@@ -1,5 +1,6 @@
 import { Discord, DiscordREST } from "dfx";
 import { DateTime, Effect, Layer, PartitionedSemaphore, Queue } from "effect";
+import { missedMessages } from "./catch-up.ts";
 import { Inbox, refused, untilDiscordRecovers } from "./discord.ts";
 import type { Heard, Incoming, Person } from "./message.ts";
 import { Sessions } from "./sessions.ts";
@@ -10,7 +11,12 @@ const COMMANDS = [
   { name: "reset", description: "Start a fresh session in this channel" },
 ] as const;
 
-export type User = { id: string; username: string; global_name?: string | null };
+export type User = {
+  id: string;
+  username: string;
+  global_name?: string | null;
+  bot?: boolean | undefined;
+};
 type Member = { nick?: string | null } | undefined;
 
 export const person = (user: User, member?: Member): Person => ({
@@ -28,6 +34,13 @@ type Raw = {
   member?: Member;
   mentions: readonly (User & { member?: Member })[];
   attachments: readonly { filename: string; url: string; content_type?: string | undefined }[];
+};
+
+type Received = Raw & {
+  type: number;
+  channel_id: string;
+  guild_id?: string | undefined;
+  referenced_message?: Pick<Raw, "author" | "content"> | null | undefined;
 };
 
 const heard = (message: Raw): Heard => ({
@@ -70,9 +83,7 @@ export const layer = Layer.effectDiscard(
       Effect.orElseSucceed(() => undefined),
     );
 
-    const onMessage = Effect.fn("Gateway.onMessage")(function* (
-      message: Discord.GatewayMessageCreateDispatchData,
-    ) {
+    const onMessage = Effect.fn("Gateway.onMessage")(function* (message: Received) {
       const isReply = message.type === Discord.MessageType.REPLY;
       if (message.author.bot || !(isReply || message.type === Discord.MessageType.DEFAULT)) return;
       if (!(yield* belongs(message.guild_id, message.author))) return;
@@ -118,13 +129,22 @@ export const layer = Layer.effectDiscard(
         Effect.catchCause((cause) => Effect.logError("event failed", cause)),
       );
 
+    const inTurn = (message: Received) =>
+      survive(onMessage(message)).pipe(
+        PartitionedSemaphore.withPermit(inOrder, message.channel_id),
+        Effect.forkScoped,
+        Effect.asVoid,
+      );
+
     yield* Queue.take(inbox).pipe(
       Effect.flatMap((event) => {
-        if (event.t === "MESSAGE_CREATE")
-          return survive(onMessage(event.d)).pipe(
-            PartitionedSemaphore.withPermit(inOrder, event.d.channel_id),
-            Effect.forkScoped,
-            Effect.asVoid,
+        if (event.t === "MESSAGE_CREATE") return inTurn(event.d);
+        // Before any later event, whose message would hide the gap.
+        if (event.t === "READY")
+          return missedMessages.pipe(
+            Effect.tap((missed) => Effect.logInfo(`missed ${missed.length} messages`)),
+            Effect.flatMap(Effect.forEach(inTurn, { discard: true })),
+            survive,
           );
         if (event.t === "INTERACTION_CREATE")
           return Effect.asVoid(Effect.forkScoped(survive(onInteraction(event.d))));

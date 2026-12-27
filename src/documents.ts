@@ -7,7 +7,12 @@ import type {
 import { defineDoc } from "@earendil-works/pi-durable";
 
 type PersonRecord = { username: string; name: string; aliases: string[] };
-type ChannelRecord = { conversationId: ConversationId; lastAnswer?: EntryId };
+type ChannelRecord = {
+  conversationId: ConversationId;
+  lastAnswer?: EntryId;
+  /** The newest message its session holds; whatever came after it was missed. */
+  lastHeard?: string;
+};
 export type OwedReply = {
   channelId: string;
   submissionId: SubmissionId;
@@ -41,7 +46,7 @@ export const People = defineDoc<{ byId: Record<string, PersonRecord> }>({
   initial: () => ({ byId: {} }),
 });
 
-export const Channels = defineDoc<{ byId: Record<string, ChannelRecord> }>({
+export const Channels = defineDoc<{ since?: string; byId: Record<string, ChannelRecord> }>({
   ...shared,
   kind: "eltoro.channels",
   initial: () => ({ byId: {} }),
