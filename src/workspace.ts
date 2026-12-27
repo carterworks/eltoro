@@ -97,7 +97,7 @@ export const workspace = Effect.gen(function* () {
       section(
         "workspace",
         () =>
-          "The workspace is a Git repository holding your public site; read its AGENTS.md before you change it. Pushing to main publishes it, which takes a few minutes. Files people attach are saved on this machine and listed under their message.",
+          "The workspace is a Git repository holding your public site; read its AGENTS.md before you change it. Pushing to main publishes it, which takes a few minutes. The shell's network reaches little beyond GitHub, npm and the Nix caches, so read other sites with web_read. Files people attach are saved on this machine and listed under their message.",
       ),
     ],
   });
