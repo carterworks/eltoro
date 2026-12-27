@@ -5,13 +5,14 @@ import {
   type SettledSubmissionRecord,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { Context, DateTime, Effect, FiberSet, Layer, PartitionedSemaphore, Schedule } from "effect";
+import { Context, DateTime, Effect, FiberSet, Layer, Schedule } from "effect";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { Attachments } from "./attachments.ts";
 import { STAY_SILENT } from "./channel.ts";
 import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
+import { inTurn } from "./in-turn.ts";
 import { type Heard, type Incoming, peopleIn, transcribe } from "./message.ts";
 import { agentOn, Model } from "./model.ts";
 import { remember } from "./people.ts";
@@ -49,7 +50,7 @@ export class Sessions extends Context.Service<
       const outbound = yield* Outbound;
       const harness = yield* Harness;
       const attachments = yield* Attachments;
-      const inOrder = yield* PartitionedSemaphore.make<string>({ permits: 1 });
+      const turn = inTurn();
       const deliveries = yield* FiberSet.make<void>();
 
       const channelRecord = (channelId: string) =>
@@ -158,9 +159,7 @@ export class Sessions extends Context.Service<
           .pipe(Effect.repeat(Schedule.spaced(TYPING_REFRESH)), Effect.andThen(Effect.never));
         const settled = settlement(owed);
         return (owed.addressed ? Effect.raceFirst(settled, typing) : settled).pipe(
-          Effect.flatMap((record) =>
-            PartitionedSemaphore.withPermit(inOrder, owed.channelId)(settle(key, owed, record)),
-          ),
+          Effect.flatMap((record) => turn(owed.channelId)(settle(key, owed, record))),
           Effect.catch((error) => Effect.logError("reply not delivered", error)),
           Effect.annotateLogs({ key, channelId: owed.channelId }),
           FiberSet.run(deliveries),
