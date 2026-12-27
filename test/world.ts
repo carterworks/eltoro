@@ -17,13 +17,31 @@ export const makeWorld = Effect.gen(function* () {
   const model = yield* fakeModel(() => script).pipe(Scope.provide(servers));
   let starts = 0;
 
+  const hands = `${directory}/hands.sock`;
+  yield* files.makeDirectory(`${directory}/workspace`);
+  yield* spawner
+    .spawn(
+      ChildProcess.make(process.execPath, ["src/hands/main.ts"], {
+        killSignal: "SIGKILL",
+        extendEnv: true,
+        env: {
+          ELTORO_HANDS: hands,
+          ELTORO_WORKSPACE: `${directory}/workspace`,
+          ELTORO_ATTACHMENTS: `${directory}/attachments`,
+        },
+        stdout: "inherit",
+        stderr: "inherit",
+      }),
+    )
+    .pipe(Scope.provide(servers));
+
   const start = Effect.gen(function* () {
     const scope = yield* Scope.fork(outer);
     const child = yield* spawner
       .spawn(
         ChildProcess.make(
           process.execPath,
-          ["test/run-bot.ts", discord.url, model.url, `${directory}/eltoro.sqlite`],
+          ["test/run-bot.ts", discord.url, model.url, `${directory}/eltoro.sqlite`, hands],
           { killSignal: "SIGKILL" },
         ),
       )
@@ -41,6 +59,8 @@ export const makeWorld = Effect.gen(function* () {
 
   return {
     discord,
+    files,
+    directory,
     model,
     script: (next: Script) => Effect.sync(() => void (script = next)),
     output: () => output,

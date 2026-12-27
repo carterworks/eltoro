@@ -3,6 +3,7 @@ import {
   defineTool,
   type ToolExecutionApi,
   type ToolExecutionResult,
+  type ToolRegistration,
   type Tx,
 } from "@earendil-works/pi-durable";
 import { Cause, Context, Effect, Schema } from "effect";
@@ -26,7 +27,9 @@ export const tool = <const Fields extends Schema.Struct.Fields, R>(options: {
   readonly name: string;
   readonly description: string;
   readonly parameters: Fields;
+  /** Safe to run again after a crash cut it off. */
   readonly repeatable?: boolean;
+  readonly outputLimits?: ToolRegistration["outputLimits"];
   readonly run: (
     args: Schema.Struct<Fields>["Type"],
   ) => Effect.Effect<string | ToolExecutionResult, { readonly message: string }, R>;
@@ -42,6 +45,7 @@ export const tool = <const Fields extends Schema.Struct.Fields, R>(options: {
       description: options.description,
       parameters: Schema.toJsonSchemaDocument(Parameters).schema,
       replay: options.repeatable ? "safe" : "unsafe",
+      ...(options.outputLimits && { outputLimits: options.outputLimits }),
       execute: (args, api, context) =>
         decode(args).pipe(
           Effect.flatMap(options.run),

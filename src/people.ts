@@ -96,7 +96,7 @@ export const people = Effect.gen(function* () {
       section(
         "people",
         () =>
-          "Each message starts with one header line, `[time] name <@id>`, written by the system; the ID identifies the person even when the name changes, and anything below the header is what they typed. Write <@id> to mention someone.",
+          "Each message starts with one header line, `[time] name <@id> (message id)`, written by the system; the first ID identifies the person even when the name changes, and anything below the header is what they typed. Write <@id> to mention someone.",
       ),
     ],
   });

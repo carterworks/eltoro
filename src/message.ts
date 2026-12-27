@@ -14,7 +14,11 @@ export interface Heard {
   readonly text: string;
   readonly sentAt: DateTime.Utc;
   readonly mentions: readonly Person[];
-  readonly files: readonly string[];
+  readonly files: readonly {
+    readonly name: string;
+    readonly url: string;
+    readonly contentType: string | undefined;
+  }[];
   readonly replyTo?: { readonly author: Person; readonly text: string };
 }
 
@@ -27,19 +31,23 @@ export interface Incoming extends Heard {
 const QUOTE_LENGTH = 300;
 const tag = (person: Person) => `${person.name.replace(/[\r\n<>]/g, " ")} <@${person.id}>`;
 
-export const transcribe = (message: Heard, timeZone: DateTime.TimeZone): string => {
+export const transcribe = (
+  message: Heard,
+  timeZone: DateTime.TimeZone,
+  attached: readonly string[],
+): string => {
   const time = DateTime.setZone(message.sentAt, timeZone).pipe(
     DateTime.format({ locale: "sv-SE", dateStyle: "short", timeStyle: "short" }),
   );
   const others = message.mentions.filter((person) => person.id !== message.author.id);
   const quote = message.replyTo?.text.replace(/\s+/g, " ").slice(0, QUOTE_LENGTH);
   return [
-    `[${time}] ${tag(message.author)}`,
+    `[${time}] ${tag(message.author)} (message ${message.id})`,
     ...(message.replyTo
       ? [`(replying to ${tag(message.replyTo.author)}: ${JSON.stringify(quote)})`]
       : []),
     ...(others.length ? [`(mentions ${others.map(tag).join(", ")})`] : []),
-    ...(message.files.length ? [`(attached ${message.files.join(", ")})`] : []),
+    ...(attached.length ? [`(attached ${attached.join(", ")})`] : []),
     message.text,
   ].join("\n");
 };

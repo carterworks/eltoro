@@ -80,13 +80,33 @@ const requestJson = Effect.flatMap(
   HttpServerRequest.HttpServerRequest,
   (request) => request.json,
 ) as Effect.Effect<any, unknown, HttpServerRequest.HttpServerRequest>;
+const messageBody = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  if (!request.headers["content-type"]?.startsWith("multipart/"))
+    return { input: yield* requestJson, file: undefined };
+  const web = yield* HttpServerRequest.toWeb(request);
+  const form = yield* Effect.promise(() => web.formData());
+  const file = [...form.values()].find((value) => value instanceof File)!;
+  return {
+    input: JSON.parse(String(form.get("payload_json"))),
+    file: { name: file.name, text: yield* Effect.promise(() => file.text()) },
+  };
+});
 const param = (name: string) => Effect.map(HttpRouter.params, (params) => params[name]!);
 
-type Sent = { channelId: string; content: string; nonce: string; replyTo?: string };
+type Sent = {
+  channelId: string;
+  content: string;
+  nonce: string;
+  replyTo?: string;
+  file?: { name: string; text: string };
+};
 
 export const fakeDiscord = Effect.gen(function* () {
   const sent: Sent[] = [];
   const outcomes: string[] = [];
+  const reactions: string[] = [];
+  const uploads = new Map<string, Uint8Array>();
   const messages = new Map<string, any>();
   let write: Socket.Writer["write"] | undefined;
   let sequence = 0;
@@ -175,15 +195,38 @@ export const fakeDiscord = Effect.gen(function* () {
     "GET /channels/:id/messages/:message": Effect.map(param("message"), (id) =>
       messages.has(id) ? json(messages.get(id)) : json({ message: "Unknown", code: 10008 }, 404),
     ),
+    "GET /guilds/:guild/emojis": Effect.succeed(json([{ id: "55", name: "Bull" }])),
+    "PUT /channels/:id/messages/:message/reactions/:emoji/@me": Effect.map(
+      HttpRouter.params,
+      ({ id, message, emoji }) => {
+        reactions.push(`${id} ${message} ${emoji}`);
+        return empty;
+      },
+    ),
+    "GET /cdn/:name": Effect.map(param("name"), (name) =>
+      HttpServerResponse.uint8Array(uploads.get(name)!),
+    ),
+    "POST /search": Effect.map(requestJson, ({ query }) =>
+      json({ results: [{ url: "https://a.example", title: "A", highlights: [`about ${query}`] }] }),
+    ),
+    "POST /contents": Effect.map(requestJson, ({ urls }) =>
+      json({ results: [{ url: urls[0], title: null, text: "page text" }] }),
+    ),
     "POST /channels/:id/messages": Effect.gen(function* () {
-      const input = yield* requestJson;
+      const { input, file } = yield* messageBody;
       if (failSends > 0) {
         failSends--;
         return json({ message: "down", code: 0 }, 500);
       }
       const channelId = yield* param("id");
       const replyTo = input.message_reference?.message_id;
-      sent.push({ channelId, content: input.content, nonce: input.nonce, replyTo });
+      sent.push({
+        channelId,
+        content: input.content,
+        nonce: input.nonce,
+        replyTo,
+        ...(file && { file }),
+      });
       const message = raw(channelId, toro, input.content);
       messages.set(message.id, message);
       return json(message);
@@ -198,7 +241,12 @@ export const fakeDiscord = Effect.gen(function* () {
     url: `http://${address}`,
     sent,
     outcomes,
+    reactions,
     messages,
+    upload: (name: string, contentType: string, bytes: Uint8Array) => {
+      uploads.set(name, bytes);
+      return { filename: name, url: `http://${address}/cdn/${name}`, content_type: contentType };
+    },
     raw,
     say: Effect.fnUntraced(function* (
       channelId: string,
@@ -233,7 +281,13 @@ export const fakeDiscord = Effect.gen(function* () {
 });
 
 type Turn = string | { status: number } | { tool: string; args: object };
-export type Request = { last: string; role: string; system: string; users: string[] };
+export type Request = {
+  last: string;
+  role: string;
+  system: string;
+  users: string[];
+  images: number;
+};
 export type Script = (request: Request) => Turn | Effect.Effect<Turn>;
 
 const contentOf = (value: any): string =>
@@ -252,6 +306,9 @@ export const fakeModel = (script: () => Script) =>
           role: messages.at(-1).role as string,
           system: from("system").join("\n"),
           users: from("user"),
+          images: messages
+            .flatMap((m: any) => (Array.isArray(m.content) ? m.content : []))
+            .filter((part: any) => part.type === "image_url").length,
         };
         requests.push(request);
         const scripted = script()(request);
@@ -327,7 +384,7 @@ const gatewayAt = (discord: string) =>
     }),
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor));
 
-export const bot = (options: { discord: string; model: string; state: string }) =>
+export const bot = (options: { discord: string; model: string; state: string; hands: string }) =>
   Bot.pipe(
     Layer.provide([model(options.model), gatewayAt(options.discord)]),
     Layer.provide(
@@ -338,6 +395,9 @@ export const bot = (options: { discord: string; model: string; state: string }) 
           DISCORD_GUILD_ID: GUILD,
           ELTORO_OPEN_CHANNELS: ids.hangout,
           ELTORO_STATE: options.state,
+          ELTORO_HANDS: options.hands,
+          EXA_API_KEY: "key",
+          EXA_API: options.discord,
         }),
       ),
     ),
