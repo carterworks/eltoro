@@ -615,4 +615,35 @@ describe.concurrent("el toro", () => {
       }),
     TIMEOUT,
   );
+
+  it.live(
+    "compacts a long conversation from its cached request, just before the cache expires",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, requests, script } = yield* makeWorld;
+        yield* script(({ last }) => (last.startsWith("[system]") ? "the notes" : "ok"));
+        const chat = (count: number) =>
+          Effect.forEach(Array.from({ length: count }), () =>
+            discord.say(ids.general, bob, "moo ".repeat(25_000)),
+          );
+        yield* chat(6);
+        yield* discord.say(ids.general, amy, `${mention} hi`);
+        yield* replies(1);
+        yield* chat(2);
+        yield* Effect.sleep("2 seconds");
+        expect(model.requests).toHaveLength(1);
+        const [asked, compacting] = (yield* requests(2)).map(({ body }) => body);
+        expect(compacting!.tools).toEqual(asked!.tools);
+        expect(compacting!.messages.slice(0, asked!.messages.length)).toEqual(asked!.messages);
+        yield* Effect.sleep("1 second");
+        yield* discord.say(ids.general, amy, `${mention} still there?`);
+        yield* replies(2);
+        const { users } = (yield* requests(3))[2]!;
+        expect(users.join("")).toContain("the notes");
+        expect(users.join("").length).toBeLessThan(250_000);
+        yield* Effect.sleep("4 seconds");
+        expect(model.requests).toHaveLength(3);
+      }),
+    TIMEOUT,
+  );
 });

@@ -1,14 +1,22 @@
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { createModels, type Models } from "@earendil-works/pi-ai";
 import { opencodeProvider } from "@earendil-works/pi-ai/providers/opencode";
-import { Config, Context, Effect, Layer } from "effect";
+import { Config, Context, Duration, Effect, Layer } from "effect";
+
+/** Zen states none; every prompt tried was still cached after 15 minutes. */
+const MEASURED_CACHE_SECONDS = 15 * 60;
 
 export const agentOn = (model: ModelRef) =>
   ({ model, thinkingLevel: "low", maxTurns: 100 }) as const;
 
 export class Model extends Context.Service<
   Model,
-  { readonly models: Models; readonly ref: ModelRef; readonly contextWindow: number }
+  {
+    readonly models: Models;
+    readonly ref: ModelRef;
+    readonly contextWindow: number;
+    readonly cacheLifetime: Duration.Duration;
+  }
 >()("eltoro/Model") {
   static readonly layer = Layer.effect(
     Model,
@@ -25,6 +33,7 @@ export class Model extends Context.Service<
         models,
         ref: { provider: "opencode", modelId: model },
         contextWindow: found.contextWindow,
+        cacheLifetime: Duration.seconds(found.promptCache?.short ?? MEASURED_CACHE_SECONDS),
       };
     }),
   );

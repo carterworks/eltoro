@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createModels, createProvider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { NodeHttpServer, NodeSocket } from "@effect/platform-node";
-import { ConfigProvider, Effect, Layer, Schedule, type Scope } from "effect";
+import { ConfigProvider, Duration, Effect, Layer, Schedule, type Scope } from "effect";
 import {
   type HttpMethod,
   HttpRouter,
@@ -327,6 +327,7 @@ export type Request = {
   users: string[];
   assistants: string[];
   images: number;
+  body: { messages: unknown[]; tools: unknown[] };
 };
 export type Script = (request: Request) => Turn | Effect.Effect<Turn>;
 
@@ -338,7 +339,8 @@ export const fakeModel = (script: () => Script) =>
     const requests: Request[] = [];
     const address = yield* serve({
       "POST /v1/chat/completions": Effect.gen(function* () {
-        const { messages } = yield* requestJson;
+        const body = yield* requestJson;
+        const { messages } = body;
         const from = (role: string): string[] =>
           messages.filter((m: any) => m.role === role).map((m: any) => contentOf(m.content));
         const request = {
@@ -350,6 +352,7 @@ export const fakeModel = (script: () => Script) =>
           images: messages
             .flatMap((m: any) => (Array.isArray(m.content) ? m.content : []))
             .filter((part: any) => part.type === "image_url").length,
+          body,
         };
         requests.push(request);
         const scripted = script()(request);
@@ -400,7 +403,7 @@ const model = (baseUrl: string) => {
           reasoning: false,
           input: ["text", "image"],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 128_000,
+          contextWindow: 1_000_000,
           maxTokens: 4096,
         },
       ],
@@ -410,7 +413,8 @@ const model = (baseUrl: string) => {
   return Layer.succeed(Model, {
     models,
     ref: { provider: "fake", modelId: "m" },
-    contextWindow: 128_000,
+    contextWindow: 1_000_000,
+    cacheLifetime: Duration.seconds(4),
   });
 };
 
