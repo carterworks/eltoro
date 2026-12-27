@@ -33,7 +33,9 @@ const react = Effect.gen(function* () {
     name: "react",
     description: "Add an emoji reaction to a message in this channel.",
     parameters: {
-      message: Schema.String.annotate({ description: "The message's ID, from its header" }),
+      message: Schema.String.check(Schema.isPattern(/^\d+$/)).annotate({
+        description: "The message's ID, from its header",
+      }),
       emoji: Schema.NonEmptyString.annotate({
         description: "A standard emoji such as 🐂, or the name of one of this server's own",
       }),
@@ -67,12 +69,15 @@ const sendFile = tool({
     path: Schema.NonEmptyString,
     caption: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2000))),
   },
+  repeatable: true,
   run: Effect.fnUntraced(function* ({ path, caption }) {
     const rest = yield* DiscordREST;
     const bytes = yield* (yield* Hands).Bytes({ path });
     const file = new File([new Uint8Array(bytes)], (yield* Path.Path).basename(path));
     yield* rest
       .createMessage(yield* here, {
+        nonce: `f${(yield* Call).api.taskId}`,
+        enforce_nonce: true,
         ...(caption && { content: caption }),
         allowed_mentions: { parse: ["users"] },
       })

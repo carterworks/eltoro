@@ -58,7 +58,7 @@ export const refused = (error: object) =>
   Number(error.response.status) >= 400 &&
   Number(error.response.status) < 500;
 
-const untilDiscordRecovers = Schedule.min([
+export const untilDiscordRecovers = Schedule.min([
   Schedule.exponential("500 millis"),
   Schedule.spaced("30 seconds"),
 ]);

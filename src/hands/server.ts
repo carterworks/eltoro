@@ -15,7 +15,9 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { HandsError, HandsRpcs } from "./protocol.ts";
 
 const MAX_TEXT_BYTES = 50_000;
-const MAX_FILE_BYTES = 25_000_000;
+/** In Base64 it must fit the 16 MiB that Effect allows one RPC message. */
+const MAX_FILE_BYTES = 12_000_000;
+const MAX_DOWNLOAD_BYTES = 100_000_000;
 /** How long to keep reading output held open by processes a finished command left behind. */
 const LINGER = "300 millis";
 
@@ -149,13 +151,23 @@ export const HandlersLive = HandsRpcs.toLayer(
       Download: Effect.fn("Hands.Download")(function* ({ url, folder, name }) {
         const target = path.join(attachments, path.basename(folder), path.basename(name));
         yield* files.makeDirectory(path.dirname(target), { recursive: true });
-        yield* http
-          .get(url)
-          .pipe(
-            HttpClientResponse.stream,
-            Stream.run(files.sink(target)),
-            Effect.retry({ schedule: Schedule.exponential("300 millis"), times: 2 }),
-          );
+        yield* http.get(url).pipe(
+          HttpClientResponse.stream,
+          Stream.mapAccumEffect(
+            () => 0,
+            (total, chunk) =>
+              total + chunk.length > MAX_DOWNLOAD_BYTES
+                ? new HandsError({ message: `${name} is over ${MAX_DOWNLOAD_BYTES} bytes` })
+                : Effect.succeed([total + chunk.length, [chunk]] as const),
+          ),
+          Stream.run(files.sink(target)),
+          Effect.retry({
+            schedule: Schedule.exponential("300 millis"),
+            times: 2,
+            while: (error) => !(error instanceof HandsError),
+          }),
+          Effect.tapError(() => Effect.ignore(files.remove(target, { force: true }))),
+        );
         return target;
       }, Effect.mapError(explain)),
     });

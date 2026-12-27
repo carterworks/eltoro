@@ -25,6 +25,7 @@ const bash = tool({
     ),
   },
   outputLimits: { retain: "tail" },
+  deadlineSeconds: ({ timeout = DEFAULT_TIMEOUT_SECONDS }) => timeout + 10,
   run: Effect.fnUntraced(function* ({ command, timeout = DEFAULT_TIMEOUT_SECONDS }) {
     const hands = yield* Hands;
     const { api } = yield* Call;

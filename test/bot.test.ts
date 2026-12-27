@@ -1,3 +1,6 @@
+import { rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "@effect/vitest";
 import { Deferred, Effect } from "effect";
 import { amy, BOT, bob, GUILD, ids, mallory, until } from "./fakes.ts";
@@ -426,6 +429,92 @@ describe.concurrent("el toro", () => {
           last_changed_by: "<@302>",
         });
         expect(seen[4]).toMatch(/^Deleted: /);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "answers whoever was waiting behind a request that failed",
+    () =>
+      Effect.gen(function* () {
+        const { discord, replies, requests, script } = yield* makeWorld;
+        const release = yield* Deferred.make<void>();
+        yield* script(({ last }) =>
+          last.includes("doomed")
+            ? Effect.as(Deferred.await(release), { status: 400 })
+            : `heard: ${last.split("\n").at(-1)}`,
+        );
+        yield* discord.say(ids.general, amy, `${mention} doomed`);
+        yield* requests(1);
+        yield* discord.say(ids.general, bob, `${mention} hi`);
+        yield* quiet;
+        yield* Deferred.succeed(release, undefined);
+        const said = (yield* replies(2)).map(({ content }) => content);
+        expect(said).toEqual([expect.stringContaining("something broke"), `heard: ${mention} hi`]);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "gets its shell back after the shell process was killed or impersonated",
+    () =>
+      Effect.gen(function* () {
+        const { directory, discord, replies, restartHands, script } = yield* makeWorld;
+        yield* script(({ last, role }) =>
+          role === "tool" ? last : { tool: "bash", args: { command: "echo moo" } },
+        );
+        yield* discord.say(ids.general, amy, `${mention} one`);
+        yield* replies(1);
+        const impostor = Effect.acquireUseRelease(
+          Effect.callback<Server>((resume) => {
+            const socket = `${directory}/hands.sock`;
+            rmSync(socket);
+            const server = createServer((client) => {
+              client.on("error", () => {});
+              client.write("null\n");
+            }).listen(socket, () => resume(Effect.succeed(server)));
+          }),
+          () => Effect.sleep("1 second"),
+          (server) => Effect.sync(() => server.close()),
+        );
+        yield* restartHands(impostor);
+        yield* Effect.sleep("2 seconds");
+        yield* discord.say(ids.general, amy, `${mention} two`);
+        expect((yield* replies(2))[1]!.content.trim()).toBe("moo");
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "refuses a message ID that would redirect the request",
+    () =>
+      Effect.gen(function* () {
+        const { discord, replies, script } = yield* makeWorld;
+        yield* script(({ last, role }) =>
+          role === "tool"
+            ? last
+            : {
+                tool: "react",
+                args: { message: "../../777/messages/1", emoji: "🐂", done: false },
+              },
+        );
+        yield* discord.say(ids.general, amy, `${mention} go`);
+        yield* replies(1);
+        expect(discord.reactions).toEqual([]);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "exits when its storage fails, so that it is started afresh",
+    () =>
+      Effect.gen(function* () {
+        const { discord, exited, options } = yield* makeWorld;
+        const blocker = new DatabaseSync(options.state, { timeout: 5_000 });
+        yield* Effect.addFinalizer(() => Effect.sync(() => blocker.close()));
+        blocker.exec("begin immediate");
+        yield* discord.say(ids.general, amy, `${mention} hi`);
+        expect(yield* exited).toBe(1);
       }),
     TIMEOUT,
   );

@@ -19,7 +19,7 @@ export const makeWorld = Effect.gen(function* () {
 
   const hands = `${directory}/hands.sock`;
   yield* files.makeDirectory(`${directory}/workspace`);
-  yield* spawner
+  const startHands = spawner
     .spawn(
       ChildProcess.make(process.execPath, ["src/hands/main.ts"], {
         killSignal: "SIGKILL",
@@ -34,6 +34,7 @@ export const makeWorld = Effect.gen(function* () {
       }),
     )
     .pipe(Scope.provide(servers));
+  let handsChild = yield* startHands;
 
   const start = Effect.gen(function* () {
     const scope = yield* Scope.fork(outer);
@@ -75,6 +76,12 @@ export const makeWorld = Effect.gen(function* () {
         () => model.requests.length >= count && model.requests,
         () => `${count} model requests; the bot logged ${output}`,
       ),
+    exited: Effect.suspend(() => child.exitCode),
+    restartHands: Effect.fnUntraced(function* (whileDown: Effect.Effect<void> = Effect.void) {
+      yield* handsChild.kill({ killSignal: "SIGKILL" });
+      yield* whileDown;
+      handsChild = yield* startHands;
+    }),
     restart: Effect.fnUntraced(function* (
       signal: "SIGKILL" | "SIGTERM",
       whileDown: Effect.Effect<void> = Effect.void,

@@ -21,6 +21,7 @@ export const layer = Layer.effectDiscard(
       yield* Effect.forEach(due, ([id, task]) =>
         nextRun(task.when, now, timeZone).pipe(
           Effect.flatMap((next) => sessions.runTask(id, task.nextAt, next)),
+          Effect.catchCause((cause) => Effect.logError("task not started", id, cause)),
         ),
       );
     });
