@@ -353,4 +353,80 @@ describe.concurrent("el toro", () => {
       }),
     TIMEOUT,
   );
+
+  it.live(
+    "runs scheduled tasks once each, also one that came due while it was down",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, restart, script } = yield* makeWorld;
+        const inSeconds = (seconds: number) =>
+          new Date(Date.now() + seconds * 1000)
+            .toLocaleString("sv-SE", { timeZone: "America/Denver" })
+            .replace(" ", "T");
+        yield* script(({ last, role }) => {
+          if (role === "tool" || last.startsWith("[system]")) return last;
+          const [, seconds, task] = last.match(/in (\d+): (.*)/)!;
+          return {
+            tool: "schedule_task",
+            args: { task, at: inSeconds(Number(seconds)), requested_by: "<@301>" },
+          };
+        });
+        yield* discord.say(ids.general, amy, `${mention} in 2: feed the bull`);
+        const [, first] = yield* replies(2);
+        expect(first).toMatchObject({ channelId: ids.general, replyTo: undefined });
+        expect(first!.content).toContain("Scheduled task 1, set up by <@301>");
+        expect(first!.content).toContain("feed the bull");
+        yield* discord.say(ids.general, amy, `${mention} in 2: brush the bull`);
+        yield* replies(3);
+        yield* restart("SIGKILL", Effect.sleep("2 seconds"));
+        expect((yield* replies(4))[3]!.content).toContain("brush the bull");
+        yield* Effect.sleep("1500 millis");
+        expect(discord.sent).toHaveLength(4);
+        yield* script(({ role, last }) =>
+          role === "tool" ? last : { tool: "list_tasks", args: {} },
+        );
+        yield* discord.say(ids.general, amy, `${mention} what is left?`);
+        expect((yield* replies(5))[4]!.content).toBe("There are no scheduled tasks.");
+        expect(model.requests.filter(({ last }) => last.startsWith("[system]"))).toHaveLength(2);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "lets anyone change a repeating task and records who did",
+    () =>
+      Effect.gen(function* () {
+        const { discord, replies, script } = yield* makeWorld;
+        const steps = [
+          {
+            tool: "schedule_task",
+            args: { task: "news", cron: "0 9 * * 1-5", requested_by: "301" },
+          },
+          { tool: "schedule_task", args: { task: "spam", cron: "* * * * *", requested_by: "301" } },
+          { tool: "change_task", args: { id: "1", paused: true, requested_by: "302" } },
+          { tool: "delete_task", args: { id: "1", requested_by: "302" } },
+        ];
+        const seen: string[] = [];
+        let step = 0;
+        yield* script(({ last }) => {
+          seen.push(last);
+          return steps[step++] ?? "done";
+        });
+        yield* discord.say(ids.general, amy, `${mention} go`);
+        yield* replies(1);
+        expect(JSON.parse(seen[1]!)).toMatchObject({
+          id: "1",
+          cron: "0 9 * * 1-5",
+          created_by: "<@301>",
+          next: expect.stringContaining("T09:00:00"),
+        });
+        expect(seen[2]).toBe("Tasks can run at most every 5 minutes.");
+        expect(JSON.parse(seen[3]!)).toMatchObject({
+          next: "paused",
+          last_changed_by: "<@302>",
+        });
+        expect(seen[4]).toMatch(/^Deleted: /);
+      }),
+    TIMEOUT,
+  );
 });

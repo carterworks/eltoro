@@ -219,6 +219,9 @@ export const fakeDiscord = Effect.gen(function* () {
         return json({ message: "down", code: 0 }, 500);
       }
       const channelId = yield* param("id");
+      const repeated =
+        input.enforce_nonce && [...messages.values()].find((m) => m.nonce === input.nonce);
+      if (repeated) return json(repeated);
       const replyTo = input.message_reference?.message_id;
       sent.push({
         channelId,
@@ -227,7 +230,7 @@ export const fakeDiscord = Effect.gen(function* () {
         replyTo,
         ...(file && { file }),
       });
-      const message = raw(channelId, toro, input.content);
+      const message = raw(channelId, toro, input.content, { nonce: input.nonce });
       messages.set(message.id, message);
       return json(message);
     }),

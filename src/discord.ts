@@ -56,7 +56,13 @@ export class Outbound extends Context.Service<
   Outbound,
   {
     /** Keeps trying while Discord is down; a reply Discord refuses is logged and dropped. */
-    reply(channelId: string, messageId: string, text: string): Effect.Effect<void>;
+    reply(reply: {
+      readonly channelId: string;
+      /** Identifies the reply, so Discord drops it when a retry after a crash sends it again. */
+      readonly key: string;
+      readonly replyTo: string | undefined;
+      readonly text: string;
+    }): Effect.Effect<void>;
     typing(channelId: string): Effect.Effect<void>;
   }
 >()("eltoro/discord/Outbound") {
@@ -66,20 +72,20 @@ export class Outbound extends Context.Service<
       const rest = yield* DiscordREST;
       return {
         reply: Effect.fn("Outbound.reply")(
-          function* (channelId, messageId, text) {
+          function* ({ channelId, key, replyTo, text }) {
             yield* Effect.forEach(
               split(text),
               (content, part) =>
                 rest
                   .createMessage(channelId, {
                     content,
-                    // Discord drops a repeated nonce, so a reply retried after a crash posts once.
-                    nonce: `${messageId}-${part}`,
+                    nonce: `${key}-${part}`,
                     enforce_nonce: true,
                     allowed_mentions: { parse: ["users"], replied_user: true },
-                    ...(part === 0 && {
-                      message_reference: { message_id: messageId, fail_if_not_exists: false },
-                    }),
+                    ...(replyTo !== undefined &&
+                      part === 0 && {
+                        message_reference: { message_id: replyTo, fail_if_not_exists: false },
+                      }),
                   })
                   .pipe(
                     Effect.tapError((error) =>

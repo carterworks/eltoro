@@ -18,7 +18,7 @@ export const remember = async (tx: Tx, heard: Heard) => {
 };
 
 const same = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" }) === 0;
-const bareId = (person: string) => person.replace(/^<@!?(\d+)>$/, "$1");
+export const bareId = (person: string) => person.replace(/^<@!?(\d+)>$/, "$1");
 
 const findPerson = tool({
   name: "find_person",

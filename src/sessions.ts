@@ -9,7 +9,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { Attachments } from "./attachments.ts";
 import { STAY_SILENT } from "./channel.ts";
 import { Outbound } from "./discord.ts";
-import { Channels, OwedReplies, type OwedReply } from "./documents.ts";
+import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
 import { type Heard, type Incoming, transcribe } from "./message.ts";
 import { Model } from "./model.ts";
@@ -24,6 +24,12 @@ export class Sessions extends Context.Service<
   Sessions,
   {
     receive(message: Incoming): Effect.Effect<void, HarnessError>;
+    /** Starts a due task, unless it changed since. `nextAt` is its following run, if any. */
+    runTask(
+      id: string,
+      dueAt: number,
+      nextAt: number | undefined,
+    ): Effect.Effect<void, HarnessError>;
     stop(channelId: string): Effect.Effect<boolean, HarnessError>;
     reset(channelId: string): Effect.Effect<void, HarnessError>;
   }
@@ -45,7 +51,7 @@ export class Sessions extends Context.Service<
           .pipe(Effect.map((channels) => channels?.byId[channelId]));
       const owedReplies = harness
         .use((h, context) => h.snapshot(OwedReplies, context))
-        .pipe(Effect.map((owed) => Object.entries(owed?.byMessage ?? {})));
+        .pipe(Effect.map((owed) => Object.entries(owed?.byKey ?? {})));
 
       const entryFor = (heard: Heard, transcript: string): EntryDraft => ({
         kind: "eltoro.heard",
@@ -116,17 +122,17 @@ export class Sessions extends Context.Service<
       });
 
       const settle = Effect.fn("Sessions.settle")(function* (
-        messageId: string,
-        { channelId, addressed }: OwedReply,
+        key: string,
+        { channelId, addressed, replyTo: message }: OwedReply,
         settled: SettledSubmissionRecord,
       ) {
         const answer = settled.type === "input" ? settled.answer : undefined;
         const last = (yield* channelRecord(channelId))?.lastAnswer;
         const posted = answer !== undefined && last !== undefined && answer <= last;
         const reply = posted ? "" : yield* replyTo(settled, addressed);
-        if (reply.trim()) yield* outbound.reply(channelId, messageId, reply);
+        if (reply.trim()) yield* outbound.reply({ channelId, key, replyTo: message, text: reply });
         yield* harness.commit(async (tx) => {
-          delete (await tx.doc(OwedReplies)).byMessage[messageId];
+          delete (await tx.doc(OwedReplies)).byKey[key];
           const channel = (await tx.doc(Channels)).byId[channelId];
           if (channel && answer !== undefined && !posted) channel.lastAnswer = answer;
         });
@@ -139,20 +145,17 @@ export class Sessions extends Context.Service<
           return submission.wait(context);
         });
 
-      const deliver = (messageId: string, owed: OwedReply) => {
+      const deliver = (key: string, owed: OwedReply) => {
         const typing = outbound
           .typing(owed.channelId)
           .pipe(Effect.repeat(Schedule.spaced(TYPING_REFRESH)), Effect.andThen(Effect.never));
         const settled = settlement(owed);
         return (owed.addressed ? Effect.raceFirst(settled, typing) : settled).pipe(
           Effect.flatMap((record) =>
-            PartitionedSemaphore.withPermit(
-              inOrder,
-              owed.channelId,
-            )(settle(messageId, owed, record)),
+            PartitionedSemaphore.withPermit(inOrder, owed.channelId)(settle(key, owed, record)),
           ),
           Effect.catch((error) => Effect.logError("reply not delivered", error)),
-          Effect.annotateLogs({ messageId, channelId: owed.channelId }),
+          Effect.annotateLogs({ key, channelId: owed.channelId }),
           FiberSet.run(deliveries),
         );
       };
@@ -185,8 +188,8 @@ export class Sessions extends Context.Service<
             content: [{ type: "text", text: transcript }, ...images],
           });
           const { channelId, addressed } = message;
-          const reply = { channelId, submissionId, addressed };
-          (await tx.doc(OwedReplies)).byMessage[message.id] = reply;
+          const reply = { channelId, submissionId, addressed, replyTo: message.id };
+          (await tx.doc(OwedReplies)).byKey[message.id] = reply;
           await remember(tx, message);
           return reply;
         });
@@ -194,7 +197,7 @@ export class Sessions extends Context.Service<
       });
 
       yield* harness.use(async (h) => h.resume());
-      yield* Effect.forEach(yield* owedReplies, ([messageId, owed]) => deliver(messageId, owed));
+      yield* Effect.forEach(yield* owedReplies, ([key, owed]) => deliver(key, owed));
 
       return {
         receive: Effect.fn("Sessions.receive")(function* (message) {
@@ -203,6 +206,30 @@ export class Sessions extends Context.Service<
           yield* message.addressed || settings.openChannels.has(message.channelId)
             ? answer(conversation, message, transcript, images)
             : overhear(conversation, message, transcript);
+        }),
+        runTask: Effect.fn("Sessions.runTask")(function* (id, dueAt, nextAt) {
+          const doc = yield* harness.use((h, context) => h.snapshot(Schedules, context));
+          const channelId = doc?.byId[id]?.channelId;
+          const conversation = channelId && (yield* existing(channelId));
+          if (!conversation) return;
+          const key = `t${id}-${dueAt}`;
+          const owed = yield* harness.commit(async (tx) => {
+            const { byId } = await tx.doc(Schedules);
+            const task = byId[id];
+            if (!task || task.paused || task.nextAt !== dueAt) return undefined;
+            const submissionId = await conversation.admit(tx, {
+              type: "input",
+              requestId: key,
+              whenBusy: "followUp",
+              content: `[system] Scheduled task ${id}, set up by <@${task.createdBy}>, is due. Carry it out now and post the result.\n${task.prompt}`,
+            });
+            const reply = { channelId, submissionId, addressed: true };
+            (await tx.doc(OwedReplies)).byKey[key] = reply;
+            if (nextAt === undefined) delete byId[id];
+            else task.nextAt = nextAt;
+            return reply;
+          });
+          if (owed) yield* deliver(key, owed);
         }),
         stop: Effect.fn("Sessions.stop")(function* (channelId) {
           const conversation = yield* existing(channelId);
