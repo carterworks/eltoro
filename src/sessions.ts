@@ -5,14 +5,18 @@ import {
   type SettledSubmissionRecord,
 } from "@earendil-works/pi-durable";
 import { Context, DateTime, Effect, FiberSet, Layer, PartitionedSemaphore, Schedule } from "effect";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import { Attachments } from "./attachments.ts";
+import { STAY_SILENT } from "./channel.ts";
 import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply } from "./documents.ts";
-import { Harness, HarnessError, STAY_SILENT } from "./harness.ts";
+import { Harness, HarnessError } from "./harness.ts";
 import { type Heard, type Incoming, transcribe } from "./message.ts";
 import { Model } from "./model.ts";
 import { remember } from "./people.ts";
 import { Settings } from "./settings.ts";
 
+const MAX_TURNS = 100;
 const TYPING_REFRESH = "8 seconds";
 const EXPECTED_ENDINGS = new Set(["aborted", "reset"]);
 
@@ -31,6 +35,7 @@ export class Sessions extends Context.Service<
       const model = yield* Model;
       const outbound = yield* Outbound;
       const harness = yield* Harness;
+      const attachments = yield* Attachments;
       const inOrder = yield* PartitionedSemaphore.make<string>({ permits: 1 });
       const deliveries = yield* FiberSet.make<void>();
 
@@ -42,16 +47,21 @@ export class Sessions extends Context.Service<
         .use((h, context) => h.snapshot(OwedReplies, context))
         .pipe(Effect.map((owed) => Object.entries(owed?.byMessage ?? {})));
 
-      const entryFor = (heard: Heard): EntryDraft => ({
+      const entryFor = (heard: Heard, transcript: string): EntryDraft => ({
         kind: "eltoro.heard",
         data: { messageId: heard.id, authorId: heard.author.id },
         model: [
           {
             role: "user",
-            content: transcribe(heard, settings.timeZone),
+            content: transcript,
             timestamp: DateTime.toEpochMillis(heard.sentAt),
           },
         ],
+      });
+
+      const prepare = Effect.fn("Sessions.prepare")(function* (heard: Heard) {
+        const { notes, images } = yield* attachments.save(heard);
+        return { transcript: transcribe(heard, settings.timeZone, notes), images };
       });
 
       const existing = Effect.fn("Sessions.existing")(function* (channelId: string) {
@@ -66,16 +76,17 @@ export class Sessions extends Context.Service<
         const found = yield* existing(message.channelId);
         if (found) return found;
         const starter = yield* message.threadStarter;
+        const opening = starter && (yield* prepare(starter)).transcript;
         return yield* harness.use((h, context) =>
           h.createConversation(
             {
               ownership: { kind: "ownerless" },
-              agent: { model: model.ref, thinkingLevel: "low" },
+              agent: { model: model.ref, thinkingLevel: "low", maxTurns: MAX_TURNS },
               init: async (tx, conversationId) => {
                 (await tx.doc(Channels)).byId[message.channelId] = { conversationId };
-                if (starter) {
+                if (starter && opening) {
                   await remember(tx, starter);
-                  await tx.appendEntry(conversationId, entryFor(starter));
+                  await tx.appendEntry(conversationId, entryFor(starter, opening));
                 }
               },
             },
@@ -149,11 +160,12 @@ export class Sessions extends Context.Service<
       const overhear = Effect.fn("Sessions.overhear")(function* (
         conversation: Conversation,
         message: Incoming,
+        transcript: string,
       ) {
         yield* harness.commit((tx) => remember(tx, message));
         yield* harness.use((_, context) =>
           conversation.submit(
-            { type: "write", requestId: message.id, entry: entryFor(message) },
+            { type: "write", requestId: message.id, entry: entryFor(message, transcript) },
             context,
           ),
         );
@@ -162,13 +174,15 @@ export class Sessions extends Context.Service<
       const answer = Effect.fn("Sessions.answer")(function* (
         conversation: Conversation,
         message: Incoming,
+        transcript: string,
+        images: readonly ImageContent[],
       ) {
         const owed = yield* harness.commit(async (tx) => {
           const submissionId = await conversation.admit(tx, {
             type: "input",
             requestId: message.id,
             whenBusy: "steer",
-            content: transcribe(message, settings.timeZone),
+            content: [{ type: "text", text: transcript }, ...images],
           });
           const { channelId, addressed } = message;
           const reply = { channelId, submissionId, addressed };
@@ -185,9 +199,10 @@ export class Sessions extends Context.Service<
       return {
         receive: Effect.fn("Sessions.receive")(function* (message) {
           const conversation = yield* open(message);
+          const { transcript, images } = yield* prepare(message);
           yield* message.addressed || settings.openChannels.has(message.channelId)
-            ? answer(conversation, message)
-            : overhear(conversation, message);
+            ? answer(conversation, message, transcript, images)
+            : overhear(conversation, message, transcript);
         }),
         stop: Effect.fn("Sessions.stop")(function* (channelId) {
           const conversation = yield* existing(channelId);

@@ -5,6 +5,15 @@ import { makeWorld, quiet } from "./world.ts";
 
 const mention = `<@${BOT}>`;
 const TIMEOUT = 25_000;
+const DOT = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+const react = (emoji: string, transcript: string, done: boolean) => ({
+  message: transcript.match(/\(message (\d+)\)/)![1],
+  emoji,
+  done,
+});
 
 describe.concurrent("el toro", () => {
   it.live(
@@ -12,14 +21,14 @@ describe.concurrent("el toro", () => {
     () =>
       Effect.gen(function* () {
         const { discord, model, replies } = yield* makeWorld;
-        yield* discord.say(ids.general, amy, "the deploy is broken");
+        const told = yield* discord.say(ids.general, amy, "the deploy is broken");
         yield* quiet;
         expect(model.requests).toHaveLength(0);
         const asked = yield* discord.say(ids.general, bob, `${mention} what broke?`);
         expect((yield* replies(1))[0]).toMatchObject({ channelId: ids.general, replyTo: asked });
         expect(model.requests[0]!.users).toEqual([
-          "[2026-12-27 15:00] Amy <@301>\nthe deploy is broken",
-          `[2026-12-27 15:00] Bob <@302>\n(mentions toro <@${BOT}>)\n${mention} what broke?`,
+          `[2026-12-27 15:00] Amy <@301> (message ${told})\nthe deploy is broken`,
+          `[2026-12-27 15:00] Bob <@302> (message ${asked})\n(mentions toro <@${BOT}>)\n${mention} what broke?`,
         ]);
       }),
     TIMEOUT,
@@ -223,6 +232,124 @@ describe.concurrent("el toro", () => {
         expect(discord.sent).toHaveLength(0);
         yield* discord.say(ids.general, amy, `${mention} help`);
         expect((yield* replies(1))[0]!.content).toContain("something broke");
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "works on files and commands, and shows the model what went wrong",
+    () =>
+      Effect.gen(function* () {
+        const { directory, discord, files, model, replies, script } = yield* makeWorld;
+        const steps = [
+          { tool: "write", args: { path: "a/b.txt", content: "one\ntwo\nthree" } },
+          { tool: "edit", args: { path: "a/b.txt", old_text: "two", new_text: "$& 2" } },
+          { tool: "edit", args: { path: "a/b.txt", old_text: "e", new_text: "x" } },
+          { tool: "read", args: { path: "a/b.txt", from_line: 2, lines: 1 } },
+          { tool: "bash", args: { command: "pwd; echo oops >&2; (sleep 30 &) ; exit 3" } },
+          { tool: "bash", args: { command: "echo begun; sleep 30", timeout: 1 } },
+          { tool: "bash", args: { command: "seq 100000" } },
+          { tool: "bash", args: { command: "printf '%%PDF-1.7\\n\\377\\376\\0' > plan.pdf" } },
+          { tool: "read", args: { path: "plan.pdf" } },
+        ];
+        let step = 0;
+        yield* script(() => steps[step++] ?? "done");
+        yield* discord.say(ids.general, amy, `${mention} go`);
+        yield* replies(1);
+        const results = model.requests.slice(1).map(({ last }) => last);
+        expect(results.slice(0, 6)).toEqual([
+          "Wrote a/b.txt.",
+          "Edited a/b.txt.",
+          expect.stringContaining("it matched 3 times"),
+          "$& 2\n[More follows; continue with from_line 3]",
+          expect.stringMatching(/\/workspace\n(.*\n)*.*Exit code 3\./),
+          expect.stringMatching(/begun\n+Stopped after 1 seconds\./),
+        ]);
+        expect(results[4]).toContain("oops");
+        expect(results[6]).toContain("100000");
+        expect(results[8]).toContain("plan.pdf is not text or an image");
+        expect(results[6]!.length).toBeLessThan(60_000);
+        expect(yield* files.readFileString(`${directory}/workspace/a/b.txt`)).toBe(
+          "one\n$& 2\nthree",
+        );
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "saves attachments on the machine and shows images to the model",
+    () =>
+      Effect.gen(function* () {
+        const { directory, discord, files, model, replies } = yield* makeWorld;
+        const text = new TextEncoder().encode("hello from a file");
+        const broken = new TextEncoder().encode("not a picture");
+        const asked = yield* discord.say(ids.general, amy, `${mention} look`, {
+          attachments: [
+            discord.upload("dot.png", "image/png", DOT),
+            discord.upload("broken.png", "image/png", broken),
+            discord.upload("notes.txt", "text/plain", text),
+          ],
+        });
+        yield* replies(1);
+        const folder = `${directory}/attachments/${asked}`;
+        expect(model.requests[0]!.images).toBe(1);
+        expect(model.requests[0]!.last).toContain(`${folder}/1-dot.png, ${folder}/2-broken.png`);
+        expect(yield* files.readFileString(`${folder}/3-notes.txt`)).toBe("hello from a file");
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "reacts, sometimes as the whole reply, and posts files",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, requests, script } = yield* makeWorld;
+        yield* script(({ last, role }) => {
+          if (last.includes("nice")) return { tool: "react", args: react("🐂", last, true) };
+          if (last.includes("bull")) return { tool: "react", args: react(":bull:", last, false) };
+          if (role === "tool" && last === "Reacted.")
+            return { tool: "bash", args: { command: "echo 1,2 > table.csv" } };
+          if (role === "tool" && last.startsWith("Done"))
+            return { tool: "send_file", args: { path: "table.csv", caption: "here" } };
+          return last;
+        });
+        const nice = yield* discord.say(ids.general, amy, `${mention} nice`);
+        yield* until(
+          () => discord.reactions.length === 1,
+          () => "the reaction",
+        );
+        yield* quiet;
+        expect(discord.sent).toHaveLength(0);
+        expect(model.requests).toHaveLength(1);
+        const bull = yield* discord.say(ids.general, amy, `${mention} bull`);
+        expect((yield* replies(2)).map(({ content, file }) => [content, file])).toEqual([
+          ["here", { name: "table.csv", text: "1,2\n" }],
+          ["Sent.", undefined],
+        ]);
+        yield* requests(5);
+        expect(discord.reactions).toEqual([
+          `${ids.general} ${nice} 🐂`,
+          `${ids.general} ${bull} Bull:55`,
+        ]);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "searches and reads the web",
+    () =>
+      Effect.gen(function* () {
+        const { discord, replies, script } = yield* makeWorld;
+        yield* script(({ last, role }) => {
+          if (role === "user") return { tool: "web_search", args: { query: "bulls" } };
+          return last.includes("about bulls")
+            ? { tool: "web_read", args: { url: "https://a.example" } }
+            : last;
+        });
+        yield* discord.say(ids.general, amy, `${mention} look it up`);
+        expect((yield* replies(1))[0]!.content).toBe(
+          "https://a.example\nhttps://a.example\n\npage text",
+        );
       }),
     TIMEOUT,
   );

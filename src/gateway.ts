@@ -1,5 +1,5 @@
 import { Discord, DiscordREST } from "dfx";
-import { DateTime, Effect, Layer, Queue } from "effect";
+import { DateTime, Effect, Layer, PartitionedSemaphore, Queue } from "effect";
 import { Inbox } from "./discord.ts";
 import type { Heard, Incoming, Person } from "./message.ts";
 import { Sessions } from "./sessions.ts";
@@ -27,7 +27,7 @@ type Raw = {
   author: User;
   member?: Member;
   mentions: readonly (User & { member?: Member })[];
-  attachments: readonly { filename: string }[];
+  attachments: readonly { filename: string; url: string; content_type?: string | undefined }[];
 };
 
 const heard = (message: Raw): Heard => ({
@@ -36,7 +36,11 @@ const heard = (message: Raw): Heard => ({
   text: message.content,
   sentAt: DateTime.makeUnsafe(message.timestamp),
   mentions: message.mentions.map((user) => person(user, user.member)),
-  files: message.attachments.map((file) => file.filename),
+  files: message.attachments.map((file) => ({
+    name: file.filename,
+    url: file.url,
+    contentType: file.content_type,
+  })),
 });
 
 export const layer = Layer.effectDiscard(
@@ -106,6 +110,7 @@ export const layer = Layer.effectDiscard(
       });
     });
 
+    const inOrder = yield* PartitionedSemaphore.make<string>({ permits: 1 });
     const survive = <A, E, R>(work: Effect.Effect<A, E, R>) =>
       work.pipe(
         Effect.asVoid,
@@ -114,7 +119,12 @@ export const layer = Layer.effectDiscard(
 
     yield* Queue.take(inbox).pipe(
       Effect.flatMap((event) => {
-        if (event.t === "MESSAGE_CREATE") return survive(onMessage(event.d));
+        if (event.t === "MESSAGE_CREATE")
+          return survive(onMessage(event.d)).pipe(
+            PartitionedSemaphore.withPermit(inOrder, event.d.channel_id),
+            Effect.forkScoped,
+            Effect.asVoid,
+          );
         if (event.t === "INTERACTION_CREATE")
           return Effect.asVoid(Effect.forkScoped(survive(onInteraction(event.d))));
         return Effect.void;
