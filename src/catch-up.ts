@@ -34,9 +34,13 @@ export const startCatchUp = Effect.gen(function* () {
     );
 
   return {
-    /** Oldest first, and only once. Waits for as long as Discord cannot list the channel. */
-    missedIn: Effect.fn("CatchUp.missedIn")(function* (channelId: string, before?: string) {
-      if (caughtUp.has(channelId)) return [];
+    /** Oldest first. Waits for as long as Discord cannot list the channel. */
+    hearMissed: Effect.fn("CatchUp.hearMissed")(function* <E, R>(
+      channelId: string,
+      hear: (message: Discord.MessageResponse) => Effect.Effect<void, E, R>,
+      before?: string,
+    ) {
+      if (caughtUp.has(channelId)) return;
       const missed: Discord.MessageResponse[] = [];
       for (let after = newestHeard(channelId); ; after = BigInt(missed.at(-1)!.id)) {
         const page = yield* patiently(
@@ -45,8 +49,11 @@ export const startCatchUp = Effect.gen(function* () {
         missed.push(...[...(page ?? [])].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1)));
         if ((page?.length ?? 0) < PAGE) break;
       }
+      const due = missed.filter(({ id }) => before === undefined || BigInt(id) < BigInt(before));
+      if (due.length > 0) yield* Effect.logInfo(`missed ${due.length} in ${channelId}`);
+      yield* Effect.forEach(due, hear, { discard: true });
+      // Only now: when a reconnect interrupts this, the channel's next message must start it again.
       caughtUp.add(channelId);
-      return missed.filter(({ id }) => before === undefined || BigInt(id) < BigInt(before));
     }),
     /** Each lookup on its own, so that one Discord cannot answer holds up nothing else. */
     forEachBehind: (

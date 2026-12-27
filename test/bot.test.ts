@@ -627,6 +627,42 @@ describe.concurrent("el toro", () => {
   );
 
   it.live(
+    "hears what it missed first, also when a reconnect interrupts that",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, restart } = yield* makeWorld;
+        yield* discord.say(ids.general, amy, `${mention} zero`);
+        yield* replies(1);
+        yield* restart(
+          "SIGTERM",
+          Effect.gen(function* () {
+            yield* discord.stallDownloads(true);
+            const id = discord.past(ids.general, amy, `${mention} missed one`);
+            const notes = discord.upload("a.txt", "text/plain", new TextEncoder().encode("a"));
+            discord.messages.get(id).attachments = [notes];
+            discord.past(ids.general, bob, "missed two");
+          }),
+        );
+        yield* quiet;
+        yield* discord.say(ids.general, bob, `${mention} live`);
+        yield* quiet;
+        yield* discord.stallDownloads(false);
+        yield* discord.sendReady;
+        const { users } = (yield* until(
+          () => model.requests.find((request) => request.users.join("").includes("live")),
+          () => "a request with the live message",
+        ))!;
+        expect(users.join("\n").match(/zero|missed one|missed two|live/g)).toEqual([
+          "zero",
+          "missed one",
+          "missed two",
+          "live",
+        ]);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
     "compacts a long conversation from its cached request, just before the cache expires",
     () =>
       Effect.gen(function* () {
