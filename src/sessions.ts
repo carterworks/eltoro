@@ -3,6 +3,7 @@ import {
   type Conversation,
   type EntryDraft,
   type SettledSubmissionRecord,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { Context, DateTime, Effect, FiberSet, Layer, PartitionedSemaphore, Schedule } from "effect";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -31,6 +32,13 @@ export class Sessions extends Context.Service<
     ): Effect.Effect<void, HarnessError>;
     stop(channelId: string): Effect.Effect<boolean, HarnessError>;
     reset(channelId: string): Effect.Effect<void, HarnessError>;
+    /** The last message each channel's session holds. `now` counts from the first start on. */
+    heardUpTo(
+      now: string,
+    ): Effect.Effect<
+      { readonly since: string; readonly byChannel: ReadonlyMap<string, string | undefined> },
+      HarnessError
+    >;
   }
 >()("eltoro/Sessions") {
   static readonly layer = Layer.effect(
@@ -159,18 +167,26 @@ export class Sessions extends Context.Service<
         );
       };
 
+      const noteHeard = async (tx: Tx, message: Incoming) => {
+        await remember(tx, peopleIn(message));
+        const channel = (await tx.doc(Channels)).byId[message.channelId];
+        if (channel && BigInt(message.id) > BigInt(channel.lastHeard ?? 0))
+          channel.lastHeard = message.id;
+      };
+
       const overhear = Effect.fn("Sessions.overhear")(function* (
         conversation: Conversation,
         message: Incoming,
         transcript: string,
       ) {
-        yield* harness.commit((tx) => remember(tx, peopleIn(message)));
-        yield* harness.use((_, context) =>
-          conversation.submit(
-            { type: "write", requestId: message.id, entry: entryFor(message, transcript) },
-            context,
-          ),
-        );
+        yield* harness.commit(async (tx) => {
+          await conversation.admit(tx, {
+            type: "write",
+            requestId: message.id,
+            entry: entryFor(message, transcript),
+          });
+          await noteHeard(tx, message);
+        });
       });
 
       const answer = Effect.fn("Sessions.answer")(function* (
@@ -189,7 +205,7 @@ export class Sessions extends Context.Service<
           const { channelId, addressed } = message;
           const reply = { channelId, submissionId, addressed, replyTo: message.id };
           (await tx.doc(OwedReplies)).byKey[message.id] = reply;
-          await remember(tx, peopleIn(message));
+          await noteHeard(tx, message);
           return reply;
         });
         yield* deliver(message.id, owed);
@@ -229,6 +245,16 @@ export class Sessions extends Context.Service<
             return reply;
           });
           if (owed) yield* deliver(key, owed);
+        }),
+        heardUpTo: Effect.fn("Sessions.heardUpTo")(function* (now) {
+          return yield* harness.commit(async (tx) => {
+            const channels = await tx.doc(Channels);
+            const since = (channels.since ??= now);
+            const byChannel = new Map(
+              Object.entries(channels.byId).map(([id, { lastHeard }]) => [id, lastHeard]),
+            );
+            return { since, byChannel };
+          });
         }),
         stop: Effect.fn("Sessions.stop")(function* (channelId) {
           const conversation = yield* existing(channelId);

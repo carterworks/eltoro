@@ -112,12 +112,17 @@ export const fakeDiscord = Effect.gen(function* () {
   const messages = new Map<string, any>();
   let write: Socket.Writer["write"] | undefined;
   let sequence = 0;
-  let nextId = (BigInt(Date.parse(SENT_AT)) - DISCORD_EPOCH) << 22n;
+  let lastId = 0n;
+  const newId = () => {
+    const now = (BigInt(Date.now()) - DISCORD_EPOCH) << 22n;
+    return String((lastId = now > lastId ? now : lastId + 1n));
+  };
+  let stalled = false;
   let failSends = 0;
   let ready = 0;
 
   const raw = (channelId: string, author: any, content: string, extra: object = {}) => ({
-    id: String(++nextId),
+    id: newId(),
     channel_id: channelId,
     guild_id: GUILD,
     author,
@@ -166,6 +171,13 @@ export const fakeDiscord = Effect.gen(function* () {
     return HttpServerResponse.empty();
   });
 
+  const channelAt = (id: string) => ({
+    id,
+    type: id === ids.thread ? 11 : id === ids.dm ? 1 : 0,
+    last_message_id: [...messages.values()].findLast((m) => m.channel_id === id)?.id,
+    ...(id === ids.thread && { parent_id: ids.general, thread_metadata: {} }),
+  });
+
   const address: string = yield* serve({
     "GET /": gateway,
     "GET /gateway/bot": Effect.suspend(() =>
@@ -187,20 +199,28 @@ export const fakeDiscord = Effect.gen(function* () {
         : json({ message: "Unknown Member", code: 10007 }, 404);
     }),
     "GET /users/:id": Effect.succeed(json({ message: "Unknown User", code: 10013 }, 404)),
-    "GET /channels/:id": Effect.map(param("id"), (id) =>
-      json({
-        id,
-        type: id === ids.thread ? 11 : 0,
-        ...(id === ids.thread && { parent_id: ids.general, thread_metadata: {} }),
-      }),
-    ),
+    "GET /channels/:id": Effect.map(param("id"), (id) => json(channelAt(id))),
     "POST /channels/:id/typing": Effect.succeed(empty),
     "GET /channels/:id/messages/:message": Effect.map(param("message"), (id) =>
       messages.has(id) ? json(messages.get(id)) : json({ message: "Unknown", code: 10008 }, 404),
     ),
-    "GET /channels/:id/messages": Effect.map(param("id"), (id) =>
-      json([...messages.values()].filter((message) => message.channel_id === id)),
+    "GET /guilds/:guild/channels": Effect.sync(() =>
+      json([ids.general, ids.hangout].map((id) => ({ ...channelAt(id), guild_id: GUILD }))),
     ),
+    "GET /guilds/:guild/threads/active": Effect.sync(() =>
+      json({ threads: [{ ...channelAt(ids.thread), guild_id: GUILD }], members: [] }),
+    ),
+    "GET /channels/:id/messages": Effect.gen(function* () {
+      const id = yield* param("id");
+      const { url } = yield* HttpServerRequest.HttpServerRequest;
+      const after = BigInt(new URL(url, "http://fake").searchParams.get("after") ?? 0);
+      const later = [...messages.values()].filter(
+        (message) => message.channel_id === id && BigInt(message.id) > after,
+      );
+      // Unlike the gateway, the API leaves out where a message is and its author's nickname.
+      const listed = later.slice(0, 100).map(({ guild_id: _, member: __, ...message }) => message);
+      return json(listed.reverse());
+    }),
     "GET /guilds/:guild/emojis": Effect.succeed(json([{ id: "55", name: "Bull" }])),
     "PUT /channels/:id/messages/:message/reactions/:emoji/@me": Effect.map(
       HttpRouter.params,
@@ -209,8 +229,8 @@ export const fakeDiscord = Effect.gen(function* () {
         return empty;
       },
     ),
-    "GET /cdn/:name": Effect.map(param("name"), (name) =>
-      HttpServerResponse.uint8Array(uploads.get(name)!),
+    "GET /cdn/:name": Effect.flatMap(param("name"), (name) =>
+      stalled ? Effect.never : Effect.succeed(HttpServerResponse.uint8Array(uploads.get(name)!)),
     ),
     "POST /search": Effect.map(requestJson, ({ query }) =>
       json({ results: [{ url: "https://a.example", title: "A", highlights: [`about ${query}`] }] }),
@@ -276,7 +296,7 @@ export const fakeDiscord = Effect.gen(function* () {
     }),
     command: (name: string, channelId: string) =>
       dispatch("INTERACTION_CREATE", {
-        id: String(++nextId),
+        id: newId(),
         application_id: BOT,
         type: 2,
         token: "t",
@@ -285,6 +305,7 @@ export const fakeDiscord = Effect.gen(function* () {
         member: { user: amy, roles: [] },
         data: { id: "1", name, type: 1 },
       }),
+    stallDownloads: (stall: boolean) => Effect.sync(() => void (stalled = stall)),
     failNextSends: (count: number) => Effect.sync(() => void (failSends = count)),
     connected: (times: number) =>
       until(

@@ -518,4 +518,63 @@ describe.concurrent("el toro", () => {
       }),
     TIMEOUT,
   );
+
+  it.live(
+    "answers what it missed while it was down, in every kind of channel",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, restart } = yield* makeWorld;
+        const direct = { guild_id: undefined, member: undefined };
+        yield* discord.say(ids.dm, amy, "zero", direct);
+        yield* replies(1);
+        yield* restart(
+          "SIGTERM",
+          Effect.sync(() => {
+            for (let i = 0; i < 120; i++) discord.past(ids.general, bob, `chatter ${i}`);
+            discord.past(ids.general, amy, `${mention} one`);
+            discord.past(ids.hangout, bob, "two");
+            discord.past(ids.dm, amy, "three");
+          }),
+        );
+        const said = (yield* replies(4))
+          .slice(1)
+          .map(({ channelId, content }) => [channelId, content]);
+        expect(new Map(said as [string, string][])).toEqual(
+          new Map([
+            [ids.general, `heard: ${mention} one`],
+            [ids.hangout, "heard: two"],
+            [ids.dm, "heard: three"],
+          ]),
+        );
+        const chatter = model.requests.find(({ last }) => last.endsWith("one"))!.users;
+        expect(chatter.slice(0, -1).map((text) => text.split("\n").at(-1))).toEqual(
+          Array.from({ length: 120 }, (_, i) => `chatter ${i}`),
+        );
+        yield* restart("SIGKILL");
+        yield* quiet;
+        expect(discord.sent).toHaveLength(4);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
+    "keeps messages that were still waiting for an attachment when it was killed",
+    () =>
+      Effect.gen(function* () {
+        const { discord, replies, restart } = yield* makeWorld;
+        yield* quiet;
+        yield* discord.stallDownloads(true);
+        const notes = discord.upload("a.txt", "text/plain", new TextEncoder().encode("a"));
+        yield* discord.say(ids.general, amy, `${mention} read this`, { attachments: [notes] });
+        yield* discord.say(ids.general, bob, `${mention} and me`);
+        yield* quiet;
+        yield* restart("SIGKILL", discord.stallDownloads(false));
+        yield* until(
+          () => discord.sent.some(({ content }) => content.endsWith("and me")),
+          () => `Bob's answer, not ${JSON.stringify(discord.sent)}`,
+        );
+        expect(yield* replies(1)).not.toHaveLength(0);
+      }),
+    TIMEOUT,
+  );
 });
