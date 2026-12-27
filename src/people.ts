@@ -1,12 +1,11 @@
 import { defineExtension, section, type Tx } from "@earendil-works/pi-durable";
 import { Effect, Schema } from "effect";
 import { People } from "./documents.ts";
-import type { Heard } from "./message.ts";
+import type { Person } from "./message.ts";
 import { Call, tool, ToolError } from "./tool.ts";
 
-export const remember = async (tx: Tx, heard: Heard) => {
+export const remember = async (tx: Tx, seen: readonly Person[]) => {
   const { byId } = await tx.doc(People);
-  const seen = [heard.author, ...heard.mentions, ...(heard.replyTo ? [heard.replyTo.author] : [])];
   for (const { id, username, name, nameIsCurrent } of seen) {
     const known = byId[id];
     if (!known) byId[id] = { username, name, aliases: [] };

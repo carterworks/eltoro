@@ -61,6 +61,7 @@ export const makeWorld = Effect.gen(function* () {
     discord,
     files,
     directory,
+    options: { discord: discord.url, model: model.url, state: `${directory}/eltoro.sqlite`, hands },
     model,
     script: (next: Script) => Effect.sync(() => void (script = next)),
     output: () => output,
