@@ -12,6 +12,17 @@ export type OwedReply = {
   channelId: string;
   submissionId: SubmissionId;
   addressed: boolean;
+  /** Absent for a scheduled task, which answers no message. */
+  replyTo?: string;
+};
+export type ScheduleRecord = {
+  channelId: string;
+  prompt: string;
+  when: { cron: string } | { at: string };
+  nextAt: number;
+  paused: boolean;
+  createdBy: string;
+  changedBy?: string;
 };
 
 const DELTAS_PER_CHECKPOINT = 100;
@@ -34,8 +45,14 @@ export const Channels = defineDoc<{ byId: Record<string, ChannelRecord> }>({
   initial: () => ({ byId: {} }),
 });
 
-export const OwedReplies = defineDoc<{ byMessage: Record<string, OwedReply> }>({
+export const OwedReplies = defineDoc<{ byKey: Record<string, OwedReply> }>({
   ...shared,
   kind: "eltoro.owed-replies",
-  initial: () => ({ byMessage: {} }),
+  initial: () => ({ byKey: {} }),
+});
+
+export const Schedules = defineDoc<{ lastId: number; byId: Record<string, ScheduleRecord> }>({
+  ...shared,
+  kind: "eltoro.schedules",
+  initial: () => ({ lastId: 0, byId: {} }),
 });

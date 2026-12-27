@@ -8,7 +8,7 @@ import { Call, text, tool, ToolError } from "./tool.ts";
 
 export const STAY_SILENT = "stay_silent";
 
-const here = Effect.gen(function* () {
+export const here = Effect.gen(function* () {
   const { api, context } = yield* Call;
   const channels = yield* Effect.promise(() => api.snapshot(Channels, context));
   const found = Object.entries(channels?.byId ?? {}).find(

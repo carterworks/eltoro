@@ -5,6 +5,7 @@ import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
 import { channel } from "./channel.ts";
 import { Model } from "./model.ts";
 import { people } from "./people.ts";
+import { schedules } from "./schedules.ts";
 import { Settings } from "./settings.ts";
 import { web } from "./web.ts";
 import { workspace } from "./workspace.ts";
@@ -34,7 +35,13 @@ export class Harness extends Context.Service<
       yield* files.makeDirectory(path.dirname(statePath), { recursive: true });
 
       const registry = createRegistry();
-      for (const extension of [yield* channel, yield* people, yield* workspace, yield* web])
+      for (const extension of [
+        yield* channel,
+        yield* people,
+        yield* workspace,
+        yield* web,
+        yield* schedules,
+      ])
         registry.install(extension);
 
       const report = Effect.runForkWith(yield* Effect.context());
