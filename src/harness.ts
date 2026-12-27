@@ -3,6 +3,7 @@ import { createRegistry, Harness as PiHarness, type Tx } from "@earendil-works/p
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
 import { channel } from "./channel.ts";
+import { cachedCompaction, compactionSettings } from "./compaction.ts";
 import { Model } from "./model.ts";
 import { people } from "./people.ts";
 import { schedules } from "./schedules.ts";
@@ -14,8 +15,6 @@ export class HarnessError extends Schema.TaggedError<HarnessError>()("HarnessErr
   cause: Schema.Defect(),
 }) {}
 
-const ACTIVE_CONTEXT_TOKENS = 100_000;
-const MIN_RESERVE_TOKENS = 16_384;
 export class Harness extends Context.Service<
   Harness,
   {
@@ -45,9 +44,15 @@ export class Harness extends Context.Service<
         registry.install(extension);
 
       const report = Effect.runForkWith(yield* Effect.context());
+      registry.install(
+        cachedCompaction(
+          () => harness,
+          (cached, input) => report(Effect.logInfo("compacting", { input, cached })),
+        ),
+      );
       const attempt = <A>(run: () => Promise<A>) =>
         Effect.tryPromise({ try: run, catch: (cause) => new HarnessError({ cause }) });
-      const harness = yield* Effect.acquireRelease(
+      const harness: PiHarness = yield* Effect.acquireRelease(
         attempt(async () =>
           PiHarness.open(
             await openNodeSqliteStorage(statePath),
@@ -56,12 +61,7 @@ export class Harness extends Context.Service<
               registry,
               settings: {
                 afterFailedRun: "continue",
-                compaction: {
-                  reserveTokens: Math.max(
-                    MIN_RESERVE_TOKENS,
-                    model.contextWindow - ACTIVE_CONTEXT_TOKENS,
-                  ),
-                },
+                compaction: compactionSettings(model.contextWindow),
               },
               onReport: (problem) => report(Effect.logWarning("harness", problem)),
             },

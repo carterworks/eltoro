@@ -2,13 +2,16 @@ import {
   AssistantEntry,
   type Conversation,
   type EntryDraft,
+  LiveDoc,
   type SettledSubmissionRecord,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { Context, DateTime, Effect, FiberSet, Layer, Schedule } from "effect";
+import { Context, DateTime, Duration, Effect, FiberMap, FiberSet, Layer, Schedule } from "effect";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { Attachments } from "./attachments.ts";
 import { STAY_SILENT } from "./channel.ts";
+import { COMPACT_ABOVE_TOKENS } from "./compaction.ts";
 import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
@@ -18,6 +21,7 @@ import { agentOn, Model } from "./model.ts";
 import { remember } from "./people.ts";
 import { Settings } from "./settings.ts";
 
+const EXPIRY_MARGIN = 0.9;
 const TYPING_REFRESH = "8 seconds";
 const EXPECTED_ENDINGS = new Set(["aborted", "reset"]);
 
@@ -52,6 +56,7 @@ export class Sessions extends Context.Service<
       const attachments = yield* Attachments;
       const turn = inTurn();
       const deliveries = yield* FiberSet.make<void>();
+      const cacheWatches = yield* FiberMap.make<string, void>();
 
       const channelRecord = (channelId: string) =>
         harness
@@ -146,6 +151,31 @@ export class Sessions extends Context.Service<
         });
       });
 
+      const compactBeforeExpiry = Effect.fn("Sessions.compactBeforeExpiry")(function* (
+        channelId: string,
+      ) {
+        const conversation = yield* existing(channelId);
+        if (!conversation) return;
+        const context = harness.use((_, context) => conversation.context(context));
+        const last = (yield* context).messages.findLast(({ role }) => role === "assistant");
+        const lifetime = Duration.toMillis(model.cacheLifetime);
+        const age = DateTime.toEpochMillis(yield* DateTime.now) - (last?.timestamp ?? 0);
+        // Reading it all again at full price would save nothing; the next request caches it anew.
+        if (age >= lifetime) return;
+        yield* Effect.sleep(Math.max(0, lifetime * EXPIRY_MARGIN - age));
+        if (estimateContextTokens((yield* context).messages).tokens <= COMPACT_ABOVE_TOKENS) return;
+        const live = yield* harness.use((h, context) =>
+          h.snapshot(LiveDoc, conversation.id, context),
+        );
+        if (live?.run || live?.compactions) return;
+        yield* harness.use((_, context) => conversation.compact(undefined, context));
+      });
+      const watchCache = (channelId: string) =>
+        compactBeforeExpiry(channelId).pipe(
+          Effect.catch((error) => Effect.logError("not compacted", channelId, error)),
+          FiberMap.run(cacheWatches, channelId),
+        );
+
       const settlement = (owed: OwedReply) =>
         harness.use(async (h, context) => {
           const submission = await h.submission(owed.submissionId, context);
@@ -160,6 +190,7 @@ export class Sessions extends Context.Service<
         const settled = settlement(owed);
         return (owed.addressed ? Effect.raceFirst(settled, typing) : settled).pipe(
           Effect.flatMap((record) => turn(owed.channelId)(settle(key, owed, record))),
+          Effect.andThen(watchCache(owed.channelId)),
           Effect.catch((error) => Effect.logError("reply not delivered", error)),
           Effect.annotateLogs({ key, channelId: owed.channelId }),
           FiberSet.run(deliveries),
@@ -212,6 +243,8 @@ export class Sessions extends Context.Service<
 
       yield* harness.use(async (h) => h.resume());
       yield* Effect.forEach(yield* owedReplies, ([key, owed]) => deliver(key, owed));
+      const channels = yield* harness.use((h, context) => h.snapshot(Channels, context));
+      yield* Effect.forEach(Object.keys(channels?.byId ?? {}), watchCache);
 
       return {
         receive: Effect.fn("Sessions.receive")(function* (message) {
