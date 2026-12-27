@@ -1,7 +1,8 @@
 import { Discord, DiscordREST } from "dfx";
-import { DateTime, Effect, Layer, PartitionedSemaphore, Queue } from "effect";
-import { missedMessages } from "./catch-up.ts";
+import { DateTime, Effect, FiberHandle, Layer, Queue } from "effect";
+import { type CatchUp, startCatchUp } from "./catch-up.ts";
 import { Inbox, refused, untilDiscordRecovers } from "./discord.ts";
+import { inTurn } from "./in-turn.ts";
 import type { Heard, Incoming, Person } from "./message.ts";
 import { Sessions } from "./sessions.ts";
 import { Settings } from "./settings.ts";
@@ -122,37 +123,60 @@ export const layer = Layer.effectDiscard(
       });
     });
 
-    const inOrder = yield* PartitionedSemaphore.make<string>({ permits: 1 });
     const survive = <A, E, R>(work: Effect.Effect<A, E, R>) =>
       work.pipe(
         Effect.asVoid,
         Effect.catchCause((cause) => Effect.logError("event failed", cause)),
       );
+    const turn = inTurn();
+    const sweep = yield* FiberHandle.make<void>();
+    let missedIn: CatchUp["missedIn"] = () => Effect.succeed([]);
 
-    const inTurn = (message: Received) =>
-      survive(onMessage(message)).pipe(
-        PartitionedSemaphore.withPermit(inOrder, message.channel_id),
-        Effect.forkScoped,
-        Effect.asVoid,
+    const hearMissed = Effect.fn("Gateway.hearMissed")(function* (
+      missed: typeof missedIn,
+      channelId: string,
+      from: string | undefined,
+      before?: string,
+    ) {
+      const messages = yield* missed(channelId, before);
+      if (messages.length > 0) yield* Effect.logInfo(`missed ${messages.length} in ${channelId}`);
+      yield* Effect.forEach(
+        messages,
+        (message) => survive(onMessage({ ...message, ...(from && { guild_id: from }) })),
+        { discard: true },
       );
+    });
 
-    yield* Queue.take(inbox).pipe(
-      Effect.flatMap((event) => {
-        if (event.t === "MESSAGE_CREATE") return inTurn(event.d);
-        // Before any later event, whose message would hide the gap.
-        if (event.t === "READY")
-          return missedMessages.pipe(
-            Effect.tap((missed) => Effect.logInfo(`missed ${missed.length} messages`)),
-            Effect.flatMap(Effect.forEach(inTurn, { discard: true })),
-            survive,
-          );
-        if (event.t === "INTERACTION_CREATE")
-          return Effect.asVoid(Effect.forkScoped(survive(onInteraction(event.d))));
-        return Effect.void;
-      }),
-      Effect.forever,
-      Effect.forkScoped,
-    );
+    const onReady = Effect.gen(function* () {
+      const catchUp = yield* startCatchUp;
+      missedIn = catchUp.missedIn;
+      yield* catchUp.channelsBehind.pipe(
+        Effect.flatMap(
+          Effect.forEach(({ id, guildId }) => turn(id)(hearMissed(catchUp.missedIn, id, guildId)), {
+            concurrency: "unbounded",
+            discard: true,
+          }),
+        ),
+        survive,
+        FiberHandle.run(sweep),
+      );
+    });
+
+    yield* Effect.gen(function* () {
+      const event = yield* Queue.take(inbox);
+      if (event.t === "READY") yield* survive(onReady);
+      if (event.t === "INTERACTION_CREATE")
+        yield* Effect.forkScoped(survive(onInteraction(event.d)));
+      if (event.t !== "MESSAGE_CREATE") return;
+      const { d: message } = event;
+      // What the channel missed goes first: this message would hide the gap.
+      yield* hearMissed(missedIn, message.channel_id, message.guild_id, message.id).pipe(
+        Effect.andThen(onMessage(message)),
+        turn(message.channel_id),
+        survive,
+        Effect.forkScoped,
+      );
+    }).pipe(Effect.forever, Effect.forkScoped);
     yield* rest.getMyApplication().pipe(
       Effect.flatMap(({ id }) => rest.bulkSetApplicationCommands(id, COMMANDS)),
       survive,

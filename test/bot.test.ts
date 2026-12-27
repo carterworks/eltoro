@@ -577,4 +577,42 @@ describe.concurrent("el toro", () => {
       }),
     TIMEOUT,
   );
+
+  it.live(
+    "keeps answering elsewhere while one channel is stuck, and loses nothing there",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, replies, restart } = yield* makeWorld;
+        yield* quiet;
+        yield* restart(
+          "SIGTERM",
+          Effect.andThen(
+            discord.failHistory(ids.general),
+            Effect.sync(() => discord.past(ids.general, amy, `${mention} missed`)),
+          ),
+        );
+        yield* discord.say(ids.general, amy, `${mention} later`);
+        yield* discord.stallDownloads(true);
+        const notes = discord.upload("a.txt", "text/plain", new TextEncoder().encode("a"));
+        yield* discord.say(ids.thread, amy, `${mention} read this`, { attachments: [notes] });
+        yield* discord.say(ids.hangout, bob, "hello");
+        yield* discord.command("stop", ids.hangout);
+        expect((yield* replies(1))[0]!.content).toBe("heard: hello");
+        yield* until(
+          () => discord.outcomes.length > 0,
+          () => "an answer to /stop",
+        );
+        yield* discord.failHistory();
+        const { content } = (yield* until(
+          () => discord.sent.find(({ channelId }) => channelId === ids.general),
+          () => `an answer in the broken channel, not ${JSON.stringify(discord.sent)}`,
+        ))!;
+        expect(content).toMatch(/missed|later/);
+        yield* until(
+          () => model.requests.some(({ users }) => /missed[^]*later/.test(users.join("\n"))),
+          () => "both messages, in order",
+        );
+      }),
+    TIMEOUT,
+  );
 });

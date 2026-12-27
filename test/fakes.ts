@@ -119,6 +119,7 @@ export const fakeDiscord = Effect.gen(function* () {
   };
   let stalled = false;
   let failSends = 0;
+  let unreadable: string | undefined;
   let ready = 0;
 
   const raw = (channelId: string, author: any, content: string, extra: object = {}) => ({
@@ -212,6 +213,7 @@ export const fakeDiscord = Effect.gen(function* () {
     ),
     "GET /channels/:id/messages": Effect.gen(function* () {
       const id = yield* param("id");
+      if (id === unreadable) return json({ message: "down", code: 0 }, 500);
       const { url } = yield* HttpServerRequest.HttpServerRequest;
       const after = BigInt(new URL(url, "http://fake").searchParams.get("after") ?? 0);
       const later = [...messages.values()].filter(
@@ -306,6 +308,7 @@ export const fakeDiscord = Effect.gen(function* () {
         data: { id: "1", name, type: 1 },
       }),
     stallDownloads: (stall: boolean) => Effect.sync(() => void (stalled = stall)),
+    failHistory: (channelId?: string) => Effect.sync(() => void (unreadable = channelId)),
     failNextSends: (count: number) => Effect.sync(() => void (failSends = count)),
     connected: (times: number) =>
       until(
