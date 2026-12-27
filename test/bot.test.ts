@@ -534,9 +534,10 @@ describe.concurrent("el toro", () => {
             discord.past(ids.general, amy, `${mention} one`);
             discord.past(ids.hangout, bob, "two");
             discord.past(ids.dm, amy, "three");
+            discord.past(ids.archived, amy, `${mention} four`);
           }),
         );
-        const said = (yield* replies(4))
+        const said = (yield* replies(5))
           .slice(1)
           .map(({ channelId, content }) => [channelId, content]);
         expect(new Map(said as [string, string][])).toEqual(
@@ -544,6 +545,7 @@ describe.concurrent("el toro", () => {
             [ids.general, `heard: ${mention} one`],
             [ids.hangout, "heard: two"],
             [ids.dm, "heard: three"],
+            [ids.archived, `heard: ${mention} four`],
           ]),
         );
         const chatter = model.requests.find(({ last }) => last.endsWith("one"))!.users;
@@ -552,7 +554,15 @@ describe.concurrent("el toro", () => {
         );
         yield* restart("SIGKILL");
         yield* quiet;
-        expect(discord.sent).toHaveLength(4);
+        expect(discord.sent).toHaveLength(5);
+        yield* restart(
+          "SIGTERM",
+          Effect.andThen(
+            discord.failHistory(ids.dm),
+            Effect.sync(() => discord.past(ids.hangout, bob, "five")),
+          ),
+        );
+        expect((yield* replies(6))[5]!.content).toBe("heard: five");
       }),
     TIMEOUT,
   );

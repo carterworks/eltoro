@@ -48,28 +48,50 @@ export const startCatchUp = Effect.gen(function* () {
       caughtUp.add(channelId);
       return missed.filter(({ id }) => before === undefined || BigInt(id) < BigInt(before));
     }),
-    channelsBehind: Effect.gen(function* () {
-      const inServer = [
-        ...((yield* patiently(rest.listGuildChannels(guildId))) ?? []),
-        ...((yield* patiently(rest.getActiveGuildThreads(guildId)))?.threads ?? []),
-      ];
-      const listed = new Set<string>(inServer.map(({ id }) => id));
-      const others = yield* Effect.forEach(
-        [...heard.byChannel.keys()].filter((id) => !listed.has(id)),
-        (id) => patiently(rest.getChannel(id)),
-        { concurrency: 4 },
+    /** Each lookup on its own, so that one Discord cannot answer holds up nothing else. */
+    forEachBehind: (
+      visit: (channelId: string, guildId: string | undefined) => Effect.Effect<void>,
+    ) => {
+      type Found = {
+        readonly id: string;
+        readonly last_message_id?: string | null | undefined;
+        readonly guild_id?: string | undefined;
+      };
+      const visitIfBehind = (channel: Found) =>
+        BigInt(channel.last_message_id ?? 0) > newestHeard(channel.id)
+          ? visit(channel.id, channel.guild_id)
+          : Effect.void;
+      const all = <A, E>(items: readonly A[], each: (item: A) => Effect.Effect<void, E>) =>
+        Effect.forEach(items, each, { concurrency: "unbounded", discard: true });
+      return Effect.all(
+        [
+          patiently(rest.listGuildChannels(guildId)).pipe(
+            Effect.flatMap((channels) =>
+              all(channels ?? [], (channel) =>
+                Effect.all(
+                  [
+                    visitIfBehind(channel),
+                    patiently(rest.listPublicArchivedThreads(channel.id, { limit: PAGE })).pipe(
+                      Effect.flatMap((archived) => all(archived?.threads ?? [], visitIfBehind)),
+                    ),
+                  ],
+                  { concurrency: "unbounded", discard: true },
+                ),
+              ),
+            ),
+          ),
+          patiently(rest.getActiveGuildThreads(guildId)).pipe(
+            Effect.flatMap((active) => all(active?.threads ?? [], visitIfBehind)),
+          ),
+          all([...heard.byChannel.keys()], (id) =>
+            patiently(rest.getChannel(id)).pipe(
+              Effect.flatMap((channel) => (channel ? visitIfBehind(channel) : Effect.void)),
+            ),
+          ),
+        ],
+        { concurrency: "unbounded", discard: true },
       );
-      return [...inServer, ...others.filter((channel) => channel !== undefined)]
-        .filter(
-          (channel) =>
-            "last_message_id" in channel &&
-            BigInt(channel.last_message_id ?? 0) > newestHeard(channel.id),
-        )
-        .map((channel) => ({
-          id: channel.id,
-          guildId: "guild_id" in channel ? channel.guild_id : undefined,
-        }));
-    }),
+    },
   };
 });
 

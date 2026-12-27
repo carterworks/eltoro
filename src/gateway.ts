@@ -150,16 +150,9 @@ export const layer = Layer.effectDiscard(
     const onReady = Effect.gen(function* () {
       const catchUp = yield* startCatchUp;
       missedIn = catchUp.missedIn;
-      yield* catchUp.channelsBehind.pipe(
-        Effect.flatMap(
-          Effect.forEach(({ id, guildId }) => turn(id)(hearMissed(catchUp.missedIn, id, guildId)), {
-            concurrency: "unbounded",
-            discard: true,
-          }),
-        ),
-        survive,
-        FiberHandle.run(sweep),
-      );
+      yield* catchUp
+        .forEachBehind((id, from) => survive(turn(id)(hearMissed(catchUp.missedIn, id, from))))
+        .pipe(survive, FiberHandle.run(sweep));
     });
 
     yield* Effect.gen(function* () {
