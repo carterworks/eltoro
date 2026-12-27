@@ -12,7 +12,9 @@ import {
 } from "effect/http";
 import { Socket } from "effect/socket";
 import { Bot } from "../src/app.ts";
+import { DiscordApiLayer } from "../src/discord.ts";
 import { Model } from "../src/model.ts";
+import { Settings } from "../src/settings.ts";
 
 const SENT_AT = "2026-12-27T22:00:00.000Z";
 const DISCORD_EPOCH = 1_420_070_400_000n;
@@ -184,6 +186,7 @@ export const fakeDiscord = Effect.gen(function* () {
         ? json({ user: member })
         : json({ message: "Unknown Member", code: 10007 }, 404);
     }),
+    "GET /users/:id": Effect.succeed(json({ message: "Unknown User", code: 10013 }, 404)),
     "GET /channels/:id": Effect.map(param("id"), (id) =>
       json({
         id,
@@ -194,6 +197,9 @@ export const fakeDiscord = Effect.gen(function* () {
     "POST /channels/:id/typing": Effect.succeed(empty),
     "GET /channels/:id/messages/:message": Effect.map(param("message"), (id) =>
       messages.has(id) ? json(messages.get(id)) : json({ message: "Unknown", code: 10008 }, 404),
+    ),
+    "GET /channels/:id/messages": Effect.map(param("id"), (id) =>
+      json([...messages.values()].filter((message) => message.channel_id === id)),
     ),
     "GET /guilds/:guild/emojis": Effect.succeed(json([{ id: "55", name: "Bull" }])),
     "PUT /channels/:id/messages/:message/reactions/:emoji/@me": Effect.map(
@@ -251,6 +257,12 @@ export const fakeDiscord = Effect.gen(function* () {
       return { filename: name, url: `http://${address}/cdn/${name}`, content_type: contentType };
     },
     raw,
+    /** Posted while the bot was not looking. */
+    past: (channelId: string, author: any, content: string) => {
+      const message = raw(channelId, author, content);
+      messages.set(message.id, message);
+      return message.id;
+    },
     say: Effect.fnUntraced(function* (
       channelId: string,
       author: any,
@@ -289,6 +301,7 @@ export type Request = {
   role: string;
   system: string;
   users: string[];
+  assistants: string[];
   images: number;
 };
 export type Script = (request: Request) => Turn | Effect.Effect<Turn>;
@@ -309,6 +322,7 @@ export const fakeModel = (script: () => Script) =>
           role: messages.at(-1).role as string,
           system: from("system").join("\n"),
           users: from("user"),
+          assistants: from("assistant"),
           images: messages
             .flatMap((m: any) => (Array.isArray(m.content) ? m.content : []))
             .filter((part: any) => part.type === "image_url").length,
@@ -387,21 +401,31 @@ const gatewayAt = (discord: string) =>
     }),
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor));
 
-export const bot = (options: { discord: string; model: string; state: string; hands: string }) =>
+type BotOptions = { discord: string; model: string; state: string; hands: string };
+
+const config = (options: BotOptions) =>
+  ConfigProvider.layer(
+    ConfigProvider.fromUnknown({
+      DISCORD_TOKEN: "token",
+      DISCORD_API: options.discord,
+      DISCORD_GUILD_ID: GUILD,
+      ELTORO_OPEN_CHANNELS: ids.hangout,
+      ELTORO_STATE: options.state,
+      ELTORO_HANDS: options.hands,
+      EXA_API_KEY: "key",
+      EXA_API: options.discord,
+    }),
+  );
+
+export const bot = (options: BotOptions) =>
   Bot.pipe(
     Layer.provide([model(options.model), gatewayAt(options.discord)]),
-    Layer.provide(
-      ConfigProvider.layer(
-        ConfigProvider.fromUnknown({
-          DISCORD_TOKEN: "token",
-          DISCORD_API: options.discord,
-          DISCORD_GUILD_ID: GUILD,
-          ELTORO_OPEN_CHANNELS: ids.hangout,
-          ELTORO_STATE: options.state,
-          ELTORO_HANDS: options.hands,
-          EXA_API_KEY: "key",
-          EXA_API: options.discord,
-        }),
-      ),
-    ),
+    Layer.provide(config(options)),
+  );
+
+/** What the import needs, pointed at the fakes. */
+export const importer = (options: BotOptions) =>
+  Layer.mergeAll(DiscordApiLayer, model(options.model)).pipe(
+    Layer.provideMerge(Settings.layer),
+    Layer.provide(config(options)),
   );

@@ -10,10 +10,10 @@ const COMMANDS = [
   { name: "reset", description: "Start a fresh session in this channel" },
 ] as const;
 
-type User = { id: string; username: string; global_name?: string | null };
+export type User = { id: string; username: string; global_name?: string | null };
 type Member = { nick?: string | null } | undefined;
 
-const person = (user: User, member?: Member): Person => ({
+export const person = (user: User, member?: Member): Person => ({
   id: user.id,
   username: user.username,
   name: member?.nick ?? user.global_name ?? user.username,

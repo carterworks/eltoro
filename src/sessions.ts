@@ -11,12 +11,11 @@ import { STAY_SILENT } from "./channel.ts";
 import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
-import { type Heard, type Incoming, transcribe } from "./message.ts";
-import { Model } from "./model.ts";
+import { type Heard, type Incoming, peopleIn, transcribe } from "./message.ts";
+import { agentOn, Model } from "./model.ts";
 import { remember } from "./people.ts";
 import { Settings } from "./settings.ts";
 
-const MAX_TURNS = 100;
 const TYPING_REFRESH = "8 seconds";
 const EXPECTED_ENDINGS = new Set(["aborted", "reset"]);
 
@@ -87,11 +86,11 @@ export class Sessions extends Context.Service<
           h.createConversation(
             {
               ownership: { kind: "ownerless" },
-              agent: { model: model.ref, thinkingLevel: "low", maxTurns: MAX_TURNS },
+              agent: agentOn(model.ref),
               init: async (tx, conversationId) => {
                 (await tx.doc(Channels)).byId[message.channelId] = { conversationId };
                 if (starter && opening) {
-                  await remember(tx, starter);
+                  await remember(tx, peopleIn(starter));
                   await tx.appendEntry(conversationId, entryFor(starter, opening));
                 }
               },
@@ -165,7 +164,7 @@ export class Sessions extends Context.Service<
         message: Incoming,
         transcript: string,
       ) {
-        yield* harness.commit((tx) => remember(tx, message));
+        yield* harness.commit((tx) => remember(tx, peopleIn(message)));
         yield* harness.use((_, context) =>
           conversation.submit(
             { type: "write", requestId: message.id, entry: entryFor(message, transcript) },
@@ -190,7 +189,7 @@ export class Sessions extends Context.Service<
           const { channelId, addressed } = message;
           const reply = { channelId, submissionId, addressed, replyTo: message.id };
           (await tx.doc(OwedReplies)).byKey[message.id] = reply;
-          await remember(tx, message);
+          await remember(tx, peopleIn(message));
           return reply;
         });
         yield* deliver(message.id, owed);

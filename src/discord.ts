@@ -1,5 +1,11 @@
 import { NodeHttpClient } from "@effect/platform-node";
-import { type Discord as Api, DiscordConfig, DiscordREST, Intents } from "dfx";
+import {
+  type Discord as Api,
+  DiscordConfig,
+  DiscordREST,
+  DiscordRESTMemoryLive,
+  Intents,
+} from "dfx";
 import { DiscordLive, DispatchHook } from "dfx/gateway";
 import { Context, Effect, Layer, Queue, Schedule } from "effect";
 import { split } from "./message.ts";
@@ -39,7 +45,12 @@ export const DiscordLayer = DiscordLive.pipe(
   Layer.provide([ConfigLive, NodeHttpClient.layerUndici]),
 );
 
-const refused = (error: object) =>
+/** Discord's API without the gateway, so nothing appears online. */
+export const DiscordApiLayer = DiscordRESTMemoryLive.pipe(
+  Layer.provide([ConfigLive, NodeHttpClient.layerUndici]),
+);
+
+export const refused = (error: object) =>
   "response" in error &&
   typeof error.response === "object" &&
   error.response !== null &&

@@ -28,6 +28,12 @@ export interface Incoming extends Heard {
   readonly threadStarter: Effect.Effect<Heard | undefined>;
 }
 
+export const peopleIn = ({ author, mentions, replyTo }: Heard): readonly Person[] => [
+  author,
+  ...mentions,
+  ...(replyTo ? [replyTo.author] : []),
+];
+
 const QUOTE_LENGTH = 300;
 const tag = (person: Person) => `${person.name.replace(/[\r\n<>]/g, " ")} <@${person.id}>`;
 

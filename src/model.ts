@@ -3,6 +3,9 @@ import { createModels, type Models } from "@earendil-works/pi-ai";
 import { opencodeProvider } from "@earendil-works/pi-ai/providers/opencode";
 import { Config, Context, Effect, Layer } from "effect";
 
+export const agentOn = (model: ModelRef) =>
+  ({ model, thinkingLevel: "low", maxTurns: 100 }) as const;
+
 export class Model extends Context.Service<
   Model,
   { readonly models: Models; readonly ref: ModelRef; readonly contextWindow: number }
