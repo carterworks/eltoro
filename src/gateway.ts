@@ -1,151 +1,131 @@
-import {
-  ChannelType,
-  Client,
-  Events,
-  GatewayIntentBits,
-  type Interaction,
-  type Message,
-  MessageType,
-  Partials,
-  type User,
-} from "discord.js";
-import { Effect, Layer, Queue, Redacted, Schema } from "effect";
+import { Discord, DiscordREST } from "dfx";
+import { DateTime, Effect, Layer, Queue } from "effect";
+import { Inbox } from "./discord.ts";
 import type { Heard, Incoming, Person } from "./message.ts";
 import { Sessions } from "./sessions.ts";
 import { Settings } from "./settings.ts";
 
-class GatewayError extends Schema.TaggedError<GatewayError>()("GatewayError", {
-  cause: Schema.Defect(),
-}) {}
-
-const call = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new GatewayError({ cause }) });
-
 const COMMANDS = [
   { name: "stop", description: "Stop what el toro is doing in this channel" },
   { name: "reset", description: "Start a fresh session in this channel" },
-];
+] as const;
 
-const person = (message: Message, user: User): Person => ({
+type User = { id: string; username: string; global_name?: string | null };
+type Member = { nick?: string | null } | undefined;
+
+const person = (user: User, member?: Member): Person => ({
   id: user.id,
   username: user.username,
-  name: message.guild?.members.cache.get(user.id)?.displayName ?? user.displayName,
+  name: member?.nick ?? user.global_name ?? user.username,
+  nameIsCurrent: member !== undefined,
 });
 
-const heard = (message: Message, quoted?: Message): Heard => ({
+type Raw = {
+  id: string;
+  content: string;
+  timestamp: string;
+  author: User;
+  member?: Member;
+  mentions: readonly (User & { member?: Member })[];
+  attachments: readonly { filename: string }[];
+};
+
+const heard = (message: Raw): Heard => ({
   id: message.id,
-  author: person(message, message.author),
+  author: person(message.author, message.member),
   text: message.content,
-  sentAt: message.createdAt,
-  mentions: message.mentions.users.map((user) => person(message, user)),
-  files: message.attachments.map((file) => file.name),
-  ...(quoted && { replyTo: { author: person(quoted, quoted.author), text: quoted.content } }),
+  sentAt: DateTime.makeUnsafe(message.timestamp),
+  mentions: message.mentions.map((user) => person(user, user.member)),
+  files: message.attachments.map((file) => file.filename),
 });
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    const settings = yield* Settings;
+    const { guildId } = yield* Settings;
     const sessions = yield* Sessions;
-    const inbox = yield* Queue.unbounded<Message>();
-    const services = yield* Effect.context();
-
-    const client = yield* Effect.acquireRelease(
-      Effect.sync(
-        () =>
-          new Client({
-            intents: [
-              GatewayIntentBits.Guilds,
-              GatewayIntentBits.GuildMessages,
-              GatewayIntentBits.MessageContent,
-              GatewayIntentBits.DirectMessages,
-            ],
-            partials: [Partials.Channel],
-            rest: { api: settings.discordApi },
-          }),
-      ),
-      (open) => Effect.promise(() => open.destroy()),
-    );
+    const inbox = yield* Inbox;
+    const rest = yield* DiscordREST;
+    const self = yield* rest.getMyUser();
 
     // The agent has a shell, so only this server's members may reach it, also by DM.
-    const belongs = (guildId: string | null, user: User) =>
-      guildId !== null
-        ? Effect.succeed(guildId === settings.guildId)
-        : call(async () => {
-            const guild = await client.guilds.fetch(settings.guildId);
-            await guild.members.fetch(user.id);
-          }).pipe(
+    const belongs = (from: string | undefined, user: User) =>
+      from !== undefined
+        ? Effect.succeed(from === guildId)
+        : rest.getGuildMember(guildId, user.id).pipe(
             Effect.as(true),
-            Effect.catch(() => Effect.succeed(false)),
+            Effect.orElseSucceed(() => false),
           );
 
-    const read = Effect.fn("Gateway.read")(function* (message: Message) {
-      const ordinary = message.type === MessageType.Default || message.type === MessageType.Reply;
-      if (!ordinary || message.author.bot || !(yield* belongs(message.guildId, message.author)))
-        return;
-      const self = client.user?.id;
-      const quoted =
-        message.type === MessageType.Reply
-          ? yield* call(() => message.fetchReference()).pipe(
-              Effect.catch(() => Effect.succeed(undefined)),
-            )
-          : undefined;
-      const { channel } = message;
+    const threadStarter = Effect.fn("Gateway.threadStarter")(
+      function* (channelId: string) {
+        const channel = yield* rest.getChannel(channelId);
+        if (!("thread_metadata" in channel) || !channel.parent_id) return undefined;
+        return heard(yield* rest.getMessage(channel.parent_id, channelId));
+      },
+      Effect.orElseSucceed(() => undefined),
+    );
+
+    const onMessage = Effect.fn("Gateway.onMessage")(function* (
+      message: Discord.GatewayMessageCreateDispatchData,
+    ) {
+      const isReply = message.type === Discord.MessageType.REPLY;
+      if (message.author.bot || !(isReply || message.type === Discord.MessageType.DEFAULT)) return;
+      if (!(yield* belongs(message.guild_id, message.author))) return;
+      const quoted = isReply ? message.referenced_message : undefined;
       const incoming: Incoming = {
-        ...heard(message, quoted),
-        channelId: message.channelId,
+        ...heard(message),
+        ...(quoted && { replyTo: { author: person(quoted.author), text: quoted.content } }),
+        channelId: message.channel_id,
         addressed:
-          channel.type === ChannelType.DM ||
-          (self !== undefined && message.mentions.users.has(self)) ||
-          (self !== undefined && quoted?.author.id === self),
-        ...(channel.isThread() && {
-          threadStarter: call(() => channel.fetchStarterMessage()).pipe(
-            Effect.map((starter) => (starter ? heard(starter) : undefined)),
-            Effect.catch(() => Effect.succeed(undefined)),
-          ),
-        }),
+          message.guild_id === undefined ||
+          quoted?.author.id === self.id ||
+          message.mentions.some((user) => user.id === self.id),
+        threadStarter: threadStarter(message.channel_id),
       };
       yield* sessions.receive(incoming);
     });
 
-    const command = Effect.fn("Gateway.command")(function* (interaction: Interaction) {
-      if (!interaction.isChatInputCommand()) return;
-      if (!(yield* belongs(interaction.guildId, interaction.user))) return;
-      yield* call(() => interaction.deferReply());
-      const { channelId } = interaction;
-      let outcome = "fresh start. what's up?";
-      if (interaction.commandName === "stop")
-        outcome = (yield* sessions.stop(channelId)) ? "stopped." : "wasn't doing anything.";
-      else yield* sessions.reset(channelId);
-      yield* call(() => interaction.editReply(outcome));
+    const onInteraction = Effect.fn("Gateway.onInteraction")(function* (
+      interaction: Discord.GatewayInteractionCreateDispatchData,
+    ) {
+      if (interaction.type !== Discord.InteractionTypes.APPLICATION_COMMAND) return;
+      const user = interaction.member?.user ?? interaction.user;
+      const channelId = interaction.channel?.id;
+      if (!user || !channelId || !(yield* belongs(interaction.guild_id, user))) return;
+      const outcome =
+        interaction.data.name === "stop"
+          ? Effect.map(sessions.stop(channelId), (busy) =>
+              busy ? "stopped." : "wasn't doing anything.",
+            )
+          : Effect.as(sessions.reset(channelId), "fresh start. what's up?");
+      yield* rest.createInteractionResponse(interaction.id, interaction.token, {
+        payload: {
+          type: Discord.InteractionCallbackTypes.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: { content: yield* outcome },
+        },
+      });
     });
 
-    const survive = <A, E>(name: string, work: Effect.Effect<A, E>) =>
-      work.pipe(Effect.catchCause((cause) => Effect.logError(name, cause)));
-    const run = Effect.runForkWith(services);
-
-    client.on(Events.MessageCreate, (message) => Queue.offerUnsafe(inbox, message));
-    client.on(Events.InteractionCreate, (interaction) =>
-      run(survive("command failed", command(interaction))),
-    );
-    client.on(Events.Error, (error) => run(Effect.logError("gateway", error)));
-    client.on(Events.ClientReady, (ready) =>
-      run(
-        Effect.logInfo(`connected as ${ready.user.tag}`).pipe(
-          Effect.andThen(
-            survive(
-              "commands not registered",
-              call(() => ready.application.commands.set(COMMANDS)),
-            ),
-          ),
-        ),
-      ),
-    );
+    const survive = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+      work.pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) => Effect.logError("event failed", cause)),
+      );
 
     yield* Queue.take(inbox).pipe(
-      Effect.flatMap((message) => survive("message failed", read(message))),
+      Effect.flatMap((event) => {
+        if (event.t === "MESSAGE_CREATE") return survive(onMessage(event.d));
+        if (event.t === "INTERACTION_CREATE")
+          return Effect.asVoid(Effect.forkScoped(survive(onInteraction(event.d))));
+        return Effect.void;
+      }),
       Effect.forever,
       Effect.forkScoped,
     );
-    yield* call(() => client.login(Redacted.value(settings.discordToken)));
+    yield* rest.getMyApplication().pipe(
+      Effect.flatMap(({ id }) => rest.bulkSetApplicationCommands(id, COMMANDS)),
+      survive,
+    );
+    yield* Effect.logInfo(`connected as ${self.username}`);
   }),
 );

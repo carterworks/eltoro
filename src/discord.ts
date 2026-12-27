@@ -1,0 +1,102 @@
+import { NodeHttpClient } from "@effect/platform-node";
+import { type Discord as Api, DiscordConfig, DiscordREST, Intents } from "dfx";
+import { DiscordLive, DispatchHook } from "dfx/gateway";
+import { Context, Effect, Layer, Queue, Schedule } from "effect";
+import { split } from "./message.ts";
+import { Settings } from "./settings.ts";
+
+/** Dispatches in arrival order, held from the first one so none is missed while the bot starts. */
+export class Inbox extends Context.Service<Inbox, Queue.Queue<Api.GatewayDispatchPayload>>()(
+  "eltoro/discord/Inbox",
+) {
+  static readonly layer = Layer.effect(Inbox, Queue.unbounded<Api.GatewayDispatchPayload>());
+}
+
+const HookLive = Layer.effect(
+  DispatchHook,
+  Effect.map(
+    Inbox,
+    (inbox) => (payload: Api.GatewayDispatchPayload) => Effect.asVoid(Queue.offer(inbox, payload)),
+  ),
+);
+
+const ConfigLive = Layer.effect(
+  DiscordConfig.DiscordConfig,
+  Effect.map(Settings, ({ discordToken, discordApi }) =>
+    DiscordConfig.make({
+      token: discordToken,
+      rest: { baseUrl: discordApi },
+      gateway: {
+        intents: Intents.fromList(["Guilds", "GuildMessages", "MessageContent", "DirectMessages"]),
+      },
+    }),
+  ),
+);
+
+export const DiscordLayer = DiscordLive.pipe(
+  Layer.provide(HookLive),
+  Layer.provideMerge(Inbox.layer),
+  Layer.provide([ConfigLive, NodeHttpClient.layerUndici]),
+);
+
+const refused = (error: object) =>
+  "response" in error &&
+  typeof error.response === "object" &&
+  error.response !== null &&
+  "status" in error.response &&
+  Number(error.response.status) >= 400 &&
+  Number(error.response.status) < 500;
+
+const untilDiscordRecovers = Schedule.min([
+  Schedule.exponential("500 millis"),
+  Schedule.spaced("30 seconds"),
+]);
+
+export class Outbound extends Context.Service<
+  Outbound,
+  {
+    /** Keeps trying while Discord is down; a reply Discord refuses is logged and dropped. */
+    reply(channelId: string, messageId: string, text: string): Effect.Effect<void>;
+    typing(channelId: string): Effect.Effect<void>;
+  }
+>()("eltoro/discord/Outbound") {
+  static readonly layer = Layer.effect(
+    Outbound,
+    Effect.gen(function* () {
+      const rest = yield* DiscordREST;
+      return {
+        reply: Effect.fn("Outbound.reply")(
+          function* (channelId, messageId, text) {
+            yield* Effect.forEach(
+              split(text),
+              (content, part) =>
+                rest
+                  .createMessage(channelId, {
+                    content,
+                    // Discord drops a repeated nonce, so a reply retried after a crash posts once.
+                    nonce: `${messageId}-${part}`,
+                    enforce_nonce: true,
+                    allowed_mentions: { parse: ["users"], replied_user: true },
+                    ...(part === 0 && {
+                      message_reference: { message_id: messageId, fail_if_not_exists: false },
+                    }),
+                  })
+                  .pipe(
+                    Effect.tapError((error) =>
+                      Effect.logWarning("reply not posted", error.message),
+                    ),
+                    Effect.retry({
+                      schedule: untilDiscordRecovers,
+                      while: (error) => !refused(error),
+                    }),
+                  ),
+              { discard: true },
+            );
+          },
+          Effect.catch((error) => Effect.logError("Discord refused a reply", error.message)),
+        ),
+        typing: (channelId) => rest.triggerTypingIndicator(channelId).pipe(Effect.ignore),
+      };
+    }),
+  );
+}

@@ -2,7 +2,6 @@ import type { ModelRef } from "@earendil-works/pi-durable";
 import { createModels, type Models } from "@earendil-works/pi-ai";
 import { opencodeProvider } from "@earendil-works/pi-ai/providers/opencode";
 import { Config, Context, Effect, Layer } from "effect";
-import { Settings } from "./settings.ts";
 
 export class Model extends Context.Service<
   Model,
@@ -11,7 +10,9 @@ export class Model extends Context.Service<
   static readonly layer = Layer.effect(
     Model,
     Effect.gen(function* () {
-      const { model } = yield* Settings;
+      const model = yield* Config.String("ELTORO_MODEL").pipe(
+        Config.withDefault("deepseek-v4.1-flash"),
+      );
       yield* Config.Redacted("OPENCODE_API_KEY");
       const models = createModels();
       models.setProvider(opencodeProvider());

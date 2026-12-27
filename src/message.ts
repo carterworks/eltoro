@@ -1,16 +1,18 @@
-import type { Effect } from "effect";
+import { DateTime, type Effect } from "effect";
 
 export interface Person {
   readonly id: string;
   readonly username: string;
   readonly name: string;
+  /** False when Discord left out the server nickname, so `name` may not be what people see. */
+  readonly nameIsCurrent: boolean;
 }
 
 export interface Heard {
   readonly id: string;
   readonly author: Person;
   readonly text: string;
-  readonly sentAt: Date;
+  readonly sentAt: DateTime.Utc;
   readonly mentions: readonly Person[];
   readonly files: readonly string[];
   readonly replyTo?: { readonly author: Person; readonly text: string };
@@ -19,18 +21,16 @@ export interface Heard {
 export interface Incoming extends Heard {
   readonly channelId: string;
   readonly addressed: boolean;
-  readonly threadStarter?: Effect.Effect<Heard | undefined>;
+  readonly threadStarter: Effect.Effect<Heard | undefined>;
 }
 
 const QUOTE_LENGTH = 300;
 const tag = (person: Person) => `${person.name.replace(/[\r\n<>]/g, " ")} <@${person.id}>`;
 
-export const transcribe = (message: Heard, timeZone: string): string => {
-  const time = message.sentAt.toLocaleString("sv-SE", {
-    timeZone,
-    dateStyle: "short",
-    timeStyle: "short",
-  });
+export const transcribe = (message: Heard, timeZone: DateTime.TimeZone): string => {
+  const time = DateTime.setZone(message.sentAt, timeZone).pipe(
+    DateTime.format({ locale: "sv-SE", dateStyle: "short", timeStyle: "short" }),
+  );
   const others = message.mentions.filter((person) => person.id !== message.author.id);
   const quote = message.replyTo?.text.replace(/\s+/g, " ").slice(0, QUOTE_LENGTH);
   return [
