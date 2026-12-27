@@ -32,7 +32,7 @@ export class Harness extends Context.Service<
       const model = yield* Model;
       const files = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      yield* files.makeDirectory(path.dirname(statePath), { recursive: true });
+      yield* files.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
 
       const registry = createRegistry();
       for (const extension of [
@@ -55,6 +55,7 @@ export class Harness extends Context.Service<
               models: model.models,
               registry,
               settings: {
+                afterFailedRun: "continue",
                 compaction: {
                   reserveTokens: Math.max(
                     MIN_RESERVE_TOKENS,
@@ -68,6 +69,18 @@ export class Harness extends Context.Service<
           ),
         ),
         (open) => Effect.promise(() => open.close(background)),
+      );
+      // Pi Durable stops for good on a storage error, so the process must start afresh.
+      yield* Effect.promise(() => harness.closed).pipe(
+        Effect.flatMap((end) =>
+          end.kind === "failed"
+            ? Effect.andThen(
+                Effect.logFatal("storage failed", end),
+                Effect.sync(() => process.exit(1)),
+              )
+            : Effect.void,
+        ),
+        Effect.forkDetach,
       );
       return {
         use: (run) => attempt(() => run(harness, background)),

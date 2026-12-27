@@ -1,6 +1,6 @@
 import { Discord, DiscordREST } from "dfx";
 import { DateTime, Effect, Layer, PartitionedSemaphore, Queue } from "effect";
-import { Inbox } from "./discord.ts";
+import { Inbox, refused, untilDiscordRecovers } from "./discord.ts";
 import type { Heard, Incoming, Person } from "./message.ts";
 import { Sessions } from "./sessions.ts";
 import { Settings } from "./settings.ts";
@@ -57,7 +57,8 @@ export const layer = Layer.effectDiscard(
         ? Effect.succeed(from === guildId)
         : rest.getGuildMember(guildId, user.id).pipe(
             Effect.as(true),
-            Effect.orElseSucceed(() => false),
+            Effect.catchIf(refused, () => Effect.succeed(false)),
+            Effect.retry(untilDiscordRecovers),
           );
 
     const threadStarter = Effect.fn("Gateway.threadStarter")(

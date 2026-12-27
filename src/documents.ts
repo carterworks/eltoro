@@ -23,6 +23,8 @@ export type ScheduleRecord = {
   paused: boolean;
   createdBy: string;
   changedBy?: string;
+  /** The tool call that made it, so that running the call again finds it. */
+  madeBy: string;
 };
 
 const DELTAS_PER_CHECKPOINT = 100;

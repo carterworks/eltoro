@@ -8,43 +8,43 @@ import { Call, tool, ToolError } from "./tool.ts";
 
 const MAX_SCHEDULES = 50;
 const MIN_GAP = Duration.minutes(5);
-const GAPS_CHECKED = 10;
+const GAPS_CHECKED = 100;
+const HAS_OFFSET = /T.*(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+const parse = (cron: string, zone: DateTime.TimeZone) =>
+  Effect.fromResult(
+    Result.mapError(
+      Cron.parse(cron, zone),
+      (error) => new ToolError({ message: `Not a cron expression: ${error.message}` }),
+    ),
+  );
+const runsAfter = (cron: Cron.Cron, now: number, count: number) =>
+  Effect.try({
+    try: () => [...Iterable.take(Cron.sequence(cron, now), count)].map((run) => run.getTime()),
+    catch: () => new ToolError({ message: "That cron expression never runs." }),
+  });
 
 /** The first run after `now`; undefined when there is none. */
-export const nextRun = (
+export const nextRun = Effect.fnUntraced(function* (
   when: ScheduleRecord["when"],
   now: number,
   zone: DateTime.TimeZone,
-): Effect.Effect<number | undefined, ToolError> => {
-  if ("at" in when)
-    return DateTime.makeZoned(when.at, { timeZone: zone, adjustForTimeZone: true }).pipe(
-      Option.match({
-        onNone: () =>
-          Effect.fail(new ToolError({ message: `"${when.at}" is not a date and time` })),
-        onSome: (at) =>
-          Effect.succeed(at.epochMilliseconds > now ? at.epochMilliseconds : undefined),
-      }),
-    );
-  return Effect.gen(function* () {
-    const cron = yield* Effect.fromResult(
-      Result.mapError(
-        Cron.parse(when.cron, zone),
-        (error) => new ToolError({ message: `Not a cron expression: ${error.message}` }),
-      ),
-    );
-    const runs = yield* Effect.try({
-      try: () =>
-        [...Iterable.take(Cron.sequence(cron, now), GAPS_CHECKED)].map((run) => run.getTime()),
-      catch: () => new ToolError({ message: "That cron expression never runs." }),
-    });
-    const tooOften = runs.some(
-      (run, index) => index > 0 && run - runs[index - 1]! < Duration.toMillis(MIN_GAP),
-    );
-    if (tooOften)
-      return yield* new ToolError({ message: "Tasks can run at most every 5 minutes." });
-    return runs[0];
+) {
+  if ("cron" in when) return (yield* runsAfter(yield* parse(when.cron, zone), now, 1))[0];
+  const at = DateTime.makeZoned(when.at, {
+    timeZone: zone,
+    adjustForTimeZone: !HAS_OFFSET.test(when.at),
   });
-};
+  if (Option.isNone(at))
+    return yield* new ToolError({ message: `"${when.at}" is not a date and time` });
+  return at.value.epochMilliseconds > now ? at.value.epochMilliseconds : undefined;
+});
+
+const checkGap = Effect.fnUntraced(function* (cron: string, now: number, zone: DateTime.TimeZone) {
+  const runs = yield* runsAfter(yield* parse(cron, zone), now, GAPS_CHECKED);
+  if (runs.some((run, index) => index > 0 && run - runs[index - 1]! < Duration.toMillis(MIN_GAP)))
+    return yield* new ToolError({ message: "Tasks can run at most every 5 minutes." });
+});
 
 const timing = {
   cron: Schema.optionalKey(
@@ -75,7 +75,9 @@ export const schedules = Effect.gen(function* () {
   const now = Effect.map(DateTime.now, DateTime.toEpochMillis);
 
   const upcoming = Effect.fnUntraced(function* (when: ScheduleRecord["when"]) {
-    const next = yield* nextRun(when, yield* now, timeZone);
+    const from = yield* now;
+    if ("cron" in when) yield* checkGap(when.cron, from, timeZone);
+    const next = yield* nextRun(when, from, timeZone);
     return next ?? (yield* new ToolError({ message: "That time has already passed." }));
   });
   const describe = (key: string, task: ScheduleRecord) => {
@@ -103,17 +105,22 @@ export const schedules = Effect.gen(function* () {
       ...timing,
       requested_by: requestedBy,
     },
+    repeatable: true,
     run: Effect.fnUntraced(function* (args) {
-      const { commit } = yield* Call;
+      const { api, commit } = yield* Call;
+      const madeBy = String(api.taskId);
       const when = yield* whenFrom(args);
       const nextAt = yield* upcoming(when);
       const channelId = yield* here;
       const made = yield* commit(async (tx) => {
         const doc = await tx.doc(Schedules);
+        const already = Object.entries(doc.byId).find(([, task]) => task.madeBy === madeBy);
+        if (already) return describe(...already);
         if (Object.keys(doc.byId).length >= MAX_SCHEDULES) return undefined;
         const key = String(++doc.lastId);
         const createdBy = bareId(args.requested_by);
-        const record = { channelId, prompt: args.task, when, nextAt, paused: false, createdBy };
+        const prompt = args.task;
+        const record = { channelId, prompt, when, nextAt, paused: false, createdBy, madeBy };
         doc.byId[key] = record;
         return describe(key, record);
       });

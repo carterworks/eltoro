@@ -6,7 +6,9 @@ import {
   type ToolRegistration,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { Cause, Context, Effect, Schema } from "effect";
+import { Cause, Context, Duration, Effect, Schema } from "effect";
+
+const DEADLINE_SECONDS = 60;
 
 export class ToolError extends Schema.TaggedError<ToolError>()("ToolError", {
   message: Schema.String,
@@ -30,6 +32,8 @@ export const tool = <const Fields extends Schema.Struct.Fields, R>(options: {
   /** Safe to run again after a crash cut it off. */
   readonly repeatable?: boolean;
   readonly outputLimits?: ToolRegistration["outputLimits"];
+  /** Calls to a shell process that is down would otherwise wait forever. */
+  readonly deadlineSeconds?: (args: Schema.Struct<Fields>["Type"]) => number;
   readonly run: (
     args: Schema.Struct<Fields>["Type"],
   ) => Effect.Effect<string | ToolExecutionResult, { readonly message: string }, R>;
@@ -48,7 +52,16 @@ export const tool = <const Fields extends Schema.Struct.Fields, R>(options: {
       ...(options.outputLimits && { outputLimits: options.outputLimits }),
       execute: (args, api, context) =>
         decode(args).pipe(
-          Effect.flatMap(options.run),
+          Effect.flatMap((parameters) => {
+            const seconds = options.deadlineSeconds?.(parameters) ?? DEADLINE_SECONDS;
+            return options.run(parameters).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.seconds(seconds),
+                orElse: () =>
+                  Effect.fail(new ToolError({ message: `No answer after ${seconds} seconds.` })),
+              }),
+            );
+          }),
           Effect.map((result) => (typeof result === "string" ? { output: text(result) } : result)),
           Effect.catchCause((cause) =>
             Cause.hasInterrupts(cause)
