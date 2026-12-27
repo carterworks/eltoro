@@ -21,7 +21,7 @@ const DISCORD_EPOCH = 1_420_070_400_000n;
 
 export const GUILD = "100";
 export const BOT = "999";
-export const ids = { general: "201", hangout: "202", thread: "203", dm: "204" };
+export const ids = { general: "201", hangout: "202", thread: "203", dm: "204", archived: "205" };
 
 export const user = (id: string, name: string, bot = false) => ({
   id,
@@ -174,9 +174,12 @@ export const fakeDiscord = Effect.gen(function* () {
 
   const channelAt = (id: string) => ({
     id,
-    type: id === ids.thread ? 11 : id === ids.dm ? 1 : 0,
+    type: id === ids.thread || id === ids.archived ? 11 : id === ids.dm ? 1 : 0,
     last_message_id: [...messages.values()].findLast((m) => m.channel_id === id)?.id,
-    ...(id === ids.thread && { parent_id: ids.general, thread_metadata: {} }),
+    ...((id === ids.thread || id === ids.archived) && {
+      parent_id: ids.general,
+      thread_metadata: {},
+    }),
   });
 
   const address: string = yield* serve({
@@ -200,7 +203,18 @@ export const fakeDiscord = Effect.gen(function* () {
         : json({ message: "Unknown Member", code: 10007 }, 404);
     }),
     "GET /users/:id": Effect.succeed(json({ message: "Unknown User", code: 10013 }, 404)),
-    "GET /channels/:id": Effect.map(param("id"), (id) => json(channelAt(id))),
+    "GET /channels/:id": Effect.map(param("id"), (id) =>
+      id === unreadable
+        ? json({ message: "down", code: 0 }, 500)
+        : json({ ...channelAt(id), ...(id !== ids.dm && { guild_id: GUILD }) }),
+    ),
+    "GET /channels/:id/threads/archived/public": Effect.map(param("id"), (id) =>
+      json({
+        threads: id === ids.general ? [{ ...channelAt(ids.archived), guild_id: GUILD }] : [],
+        members: [],
+        has_more: false,
+      }),
+    ),
     "POST /channels/:id/typing": Effect.succeed(empty),
     "GET /channels/:id/messages/:message": Effect.map(param("message"), (id) =>
       messages.has(id) ? json(messages.get(id)) : json({ message: "Unknown", code: 10008 }, 404),

@@ -293,6 +293,7 @@ export class Sessions extends Context.Service<
           if (!conversation) return false;
           const waiting = yield* owedReplies;
           yield* harness.use((_, context) => conversation.abort(context));
+          yield* watchCache(channelId);
           return waiting.some(([, owed]) => owed.channelId === channelId);
         }),
         reset: Effect.fn("Sessions.reset")(function* (channelId) {
