@@ -141,6 +141,17 @@ export const fakeDiscord = Effect.gen(function* () {
   const dispatch = (t: string, d: unknown) =>
     Effect.suspend(() => write!(JSON.stringify({ op: 0, t, s: ++sequence, d }))).pipe(Effect.orDie);
 
+  const sendReady = Effect.suspend(() =>
+    dispatch("READY", {
+      v: 10,
+      user: toro,
+      guilds: [],
+      session_id: "s",
+      resume_gateway_url: `ws://${address}`,
+      application: { id: BOT, flags: 0 },
+    }),
+  );
+
   const gateway = Effect.gen(function* () {
     const socket = yield* (yield* HttpServerRequest.HttpServerRequest).upgrade;
     const reader = yield* socket.reader;
@@ -156,14 +167,7 @@ export const fakeDiscord = Effect.gen(function* () {
           if (op === 1) return writer.write(JSON.stringify({ op: 11 }));
           if (op !== 2) return Effect.void;
           ready++;
-          return dispatch("READY", {
-            v: 10,
-            user: toro,
-            guilds: [],
-            session_id: "s",
-            resume_gateway_url: `ws://${address}`,
-            application: { id: BOT, flags: 0 },
-          });
+          return sendReady;
         }),
       ),
       Effect.forever,
@@ -323,6 +327,7 @@ export const fakeDiscord = Effect.gen(function* () {
       }),
     stallDownloads: (stall: boolean) => Effect.sync(() => void (stalled = stall)),
     failHistory: (channelId?: string) => Effect.sync(() => void (unreadable = channelId)),
+    sendReady,
     failNextSends: (count: number) => Effect.sync(() => void (failSends = count)),
     connected: (times: number) =>
       until(

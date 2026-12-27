@@ -130,28 +130,24 @@ export const layer = Layer.effectDiscard(
       );
     const turn = inTurn();
     const sweep = yield* FiberHandle.make<void>();
-    let missedIn: CatchUp["missedIn"] = () => Effect.succeed([]);
+    let catchUp: CatchUp | undefined;
 
-    const hearMissed = Effect.fn("Gateway.hearMissed")(function* (
-      missed: typeof missedIn,
+    const hearMissed = (
+      since: CatchUp | undefined,
       channelId: string,
       from: string | undefined,
       before?: string,
-    ) {
-      const messages = yield* missed(channelId, before);
-      if (messages.length > 0) yield* Effect.logInfo(`missed ${messages.length} in ${channelId}`);
-      yield* Effect.forEach(
-        messages,
+    ) =>
+      since?.hearMissed(
+        channelId,
         (message) => survive(onMessage({ ...message, ...(from && { guild_id: from }) })),
-        { discard: true },
-      );
-    });
+        before,
+      ) ?? Effect.void;
 
     const onReady = Effect.gen(function* () {
-      const catchUp = yield* startCatchUp;
-      missedIn = catchUp.missedIn;
-      yield* catchUp
-        .forEachBehind((id, from) => survive(turn(id)(hearMissed(catchUp.missedIn, id, from))))
+      const current = (catchUp = yield* startCatchUp);
+      yield* current
+        .forEachBehind((id, from) => survive(turn(id)(hearMissed(current, id, from))))
         .pipe(survive, FiberHandle.run(sweep));
     });
 
@@ -163,7 +159,7 @@ export const layer = Layer.effectDiscard(
       if (event.t !== "MESSAGE_CREATE") return;
       const { d: message } = event;
       // What the channel missed goes first: this message would hide the gap.
-      yield* hearMissed(missedIn, message.channel_id, message.guild_id, message.id).pipe(
+      yield* hearMissed(catchUp, message.channel_id, message.guild_id, message.id).pipe(
         Effect.andThen(onMessage(message)),
         turn(message.channel_id),
         survive,
