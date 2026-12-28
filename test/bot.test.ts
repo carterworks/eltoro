@@ -664,15 +664,16 @@ describe.concurrent("el toro", () => {
   );
 
   it.live(
-    "shows that it is typing, then posts only the final answer, by paragraph",
+    "posts each paragraph once as it is written, and takes back what was not the answer",
     () =>
       Effect.gen(function* () {
         const { discord, replies, script } = yield* makeWorld;
         const pause = Stream.fromEffectDrain(Effect.sleep("1 second"));
+        const written = yield* Deferred.make<void>();
         yield* script(({ role, last }) =>
           role === "tool"
             ? Stream.make("sure!\n\nanswer to ").pipe(
-                Stream.concat(pause),
+                Stream.concat(Stream.fromEffectDrain(Deferred.await(written))),
                 Stream.concat(Stream.make("amy")),
               )
             : last.endsWith("and me")
@@ -684,17 +685,23 @@ describe.concurrent("el toro", () => {
                 },
         );
         const amys = yield* discord.say(ids.hangout, amy, "go");
-        yield* Effect.sleep("1500 millis");
+        yield* replies(2);
         expect(discord.typing).toContain(ids.hangout);
+        expect(discord.deleted).toEqual(["let me look."]);
         const bobs = yield* discord.say(ids.hangout, bob, "and me");
-        yield* replies(4);
-        yield* quiet;
+        yield* Effect.sleep("1 second");
+        expect(discord.sent).toHaveLength(2);
+        yield* Deferred.succeed(written, undefined);
+        yield* replies(5);
+        yield* Effect.sleep("500 millis");
         expect(discord.sent.map(({ content, replyTo }) => [content, replyTo])).toEqual([
+          ["let me look.", amys],
           ["sure!", amys],
           ["answer to amy", undefined],
           ["sure!", bobs],
           ["answer to bob", undefined],
         ]);
+        expect(discord.deleted).toEqual(["let me look."]);
       }),
     TIMEOUT,
   );

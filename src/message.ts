@@ -98,3 +98,12 @@ export const paragraphs = (text: string): string[] => {
   }
   return posts;
 };
+
+/** Shorter, the newest block may yet turn out to be a list item, such as `1` before `1. milk`. */
+const TELLING_LENGTH = 6;
+
+/** Those posts of a text still being written that nothing written later can change. */
+export const finishedParagraphs = (partial: string): string[] => {
+  const posts = paragraphs(partial);
+  return posts.slice(0, (posts.at(-1) ?? "").length < TELLING_LENGTH ? -2 : -1);
+};

@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { Context, DateTime, Duration, Effect, FiberMap, FiberSet, Layer, Schedule } from "effect";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { Attachments } from "./attachments.ts";
 import { STAY_SILENT } from "./channel.ts";
 import { COMPACT_ABOVE_TOKENS } from "./compaction.ts";
@@ -16,7 +16,14 @@ import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
 import { inTurn } from "./in-turn.ts";
-import { type Heard, type Incoming, paragraphs, peopleIn, transcribe } from "./message.ts";
+import {
+  finishedParagraphs,
+  type Heard,
+  type Incoming,
+  paragraphs,
+  peopleIn,
+  transcribe,
+} from "./message.ts";
 import { agentOn, Model } from "./model.ts";
 import { remember } from "./people.ts";
 import { Settings } from "./settings.ts";
@@ -24,7 +31,11 @@ import { Settings } from "./settings.ts";
 const EXPIRY_MARGIN = 0.9;
 /** Discord shows it for ten seconds, but stops at every post. */
 const TYPING_REFRESH = "3 seconds";
+const PARAGRAPH_CHECK = "300 millis";
 const EXPECTED_ENDINGS = new Set(["aborted", "reset"]);
+
+const textOf = ({ content }: Pick<AssistantMessage, "content">) =>
+  content.map((part) => (part.type === "text" ? part.text : "")).join("");
 
 export class Sessions extends Context.Service<
   Sessions,
@@ -57,6 +68,11 @@ export class Sessions extends Context.Service<
       const attachments = yield* Attachments;
       const turn = inTurn();
       const deliveries = yield* FiberSet.make<void>();
+      /** What each channel has seen so far of the answer being written there. */
+      const begun = new Map<
+        string,
+        { startedAt: number; replyTo: string | undefined; posted: number; messageIds: string[] }
+      >();
       const cacheWatches = yield* FiberMap.make<string, void>();
 
       const channelRecord = (channelId: string) =>
@@ -121,18 +137,70 @@ export class Sessions extends Context.Service<
       ) {
         if (settled.status === "unanswered")
           return EXPECTED_ENDINGS.has(settled.reason) || !addressed
-            ? ""
-            : `something broke on my end (${settled.reason}). try again?`;
-        if (settled.type !== "input") return "";
+            ? undefined
+            : {
+                text: `something broke on my end (${settled.reason}). try again?`,
+                startedAt: settled.id,
+              };
+        if (settled.type !== "input") return undefined;
         const answer = yield* harness.commit((tx) => tx.entry(AssistantEntry, settled.answer));
         const said = answer?.model?.[0];
-        if (said?.role !== "assistant") return "";
+        if (said?.role !== "assistant") return undefined;
         const silent = said.content.some(
           (part) => part.type === "toolCall" && part.name === STAY_SILENT,
         );
-        return silent
-          ? ""
-          : said.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+        return { text: silent ? "" : textOf(said), startedAt: said.timestamp };
+      });
+
+      const retract = Effect.fn("Sessions.retract")(function* (channelId: string) {
+        const wrong = begun.get(channelId);
+        if (wrong) yield* outbound.retract(channelId, wrong.messageIds);
+        begun.delete(channelId);
+      });
+
+      const post = Effect.fn("Sessions.post")(function* (
+        { channelId, replyTo }: OwedReply,
+        startedAt: number,
+        posts: readonly string[],
+      ) {
+        const before = begun.get(channelId);
+        // The model failed or went on to use a tool: what it wrote before was not the answer.
+        if (before && (before.startedAt !== startedAt || posts.length < before.posted))
+          yield* retract(channelId);
+        const answer = begun.get(channelId) ?? { startedAt, replyTo, posted: 0, messageIds: [] };
+        begun.set(channelId, answer);
+        for (const text of posts.slice(answer.posted)) {
+          const messageIds = yield* outbound.reply({
+            channelId,
+            // By answer: after a crash, another message it also answers may be the one to post it.
+            key: `${channelId}-${startedAt}-${answer.posted}`,
+            replyTo: answer.posted === 0 ? answer.replyTo : undefined,
+            text,
+          });
+          answer.messageIds.push(...messageIds);
+          answer.posted++;
+        }
+      });
+
+      const postAsWritten = Effect.fn("Sessions.postAsWritten")(function* (owed: OwedReply) {
+        const conversation = yield* existing(owed.channelId);
+        if (!conversation) return;
+        yield* harness
+          .use((h, context) => h.snapshot(LiveDoc, conversation.id, context))
+          .pipe(
+            Effect.flatMap((live) => {
+              if (live?.run?.inputs[0] !== owed.submissionId) return Effect.void;
+              const writing = live.generation?.message as AssistantMessage | undefined;
+              if (live.tools || writing?.content.some(({ type }) => type === "toolCall"))
+                return retract(owed.channelId);
+              const posts = writing ? finishedParagraphs(textOf(writing)) : [];
+              return writing && posts.length > 0
+                ? post(owed, writing.timestamp, posts)
+                : Effect.void;
+            }),
+            turn(owed.channelId),
+            Effect.repeat(Schedule.spaced(PARAGRAPH_CHECK)),
+          );
       });
 
       const settle = Effect.fn("Sessions.settle")(function* (
@@ -145,16 +213,9 @@ export class Sessions extends Context.Service<
         const last = (yield* channelRecord(channelId))?.lastAnswer;
         const answered = answer !== undefined && last !== undefined && answer <= last;
         if (!answered) {
-          const posts = paragraphs(yield* replyTo(settled, addressed));
-          // By answer: after a crash, another message it also answers may be the one to post it.
-          const id = answer === undefined ? key : `a${answer}`;
-          for (const [part, text] of posts.entries())
-            yield* outbound.reply({
-              channelId,
-              key: `${id}-${part}`,
-              replyTo: part === 0 ? owed.replyTo : undefined,
-              text,
-            });
+          const reply = yield* replyTo(settled, addressed);
+          if (reply) yield* post(owed, reply.startedAt, paragraphs(reply.text));
+          begun.delete(channelId);
         }
         yield* harness.commit(async (tx) => {
           delete (await tx.doc(OwedReplies)).byKey[key];
@@ -207,6 +268,12 @@ export class Sessions extends Context.Service<
 
       const deliver = (key: string, owed: OwedReply) =>
         settlement(owed).pipe(
+          Effect.raceFirst(
+            postAsWritten(owed).pipe(
+              Effect.catch((error) => Effect.logWarning("cannot follow the answer", error)),
+              Effect.andThen(Effect.never),
+            ),
+          ),
           whileTyping(owed.channelId),
           Effect.flatMap((record) => turn(owed.channelId)(settle(key, owed, record))),
           Effect.andThen(watchCache(owed.channelId)),

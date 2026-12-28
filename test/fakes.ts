@@ -109,6 +109,7 @@ export const fakeDiscord = Effect.gen(function* () {
   const outcomes: string[] = [];
   const reactions: string[] = [];
   const typing: string[] = [];
+  const deleted: string[] = [];
   const uploads = new Map<string, Uint8Array>();
   const messages = new Map<string, any>();
   let write: Socket.Writer["write"] | undefined;
@@ -220,6 +221,10 @@ export const fakeDiscord = Effect.gen(function* () {
         has_more: false,
       }),
     ),
+    "DELETE /channels/:id/messages/:message": Effect.map(param("message"), (id) => {
+      deleted.push(messages.get(id).content);
+      return empty;
+    }),
     "POST /channels/:id/typing": Effect.map(param("id"), (id) => {
       typing.push(id);
       return empty;
@@ -296,6 +301,7 @@ export const fakeDiscord = Effect.gen(function* () {
     outcomes,
     reactions,
     typing,
+    deleted,
     messages,
     upload: (name: string, contentType: string, bytes: Uint8Array) => {
       uploads.set(name, bytes);

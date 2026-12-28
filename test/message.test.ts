@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { paragraphs, split } from "../src/message.ts";
+import { finishedParagraphs, paragraphs, split } from "../src/message.ts";
 
 test("splits long replies within Discord's limit and keeps code blocks closed", () => {
   const code = Array.from({ length: 300 }, (_, i) => `line ${i} of the program`).join("\n");
@@ -15,10 +15,11 @@ test("splits long replies within Discord's limit and keeps code blocks closed", 
   expect(split("  ")).toEqual([]);
 });
 
-test("keeps code, lists and what introduces them in one post", () => {
+test("posts paragraphs early only as they stay in the finished text", () => {
   const text =
     "hi\n\nthe list:\n\n1. milk\n\n2. eggs\n\n- hay\n\n12 cows\n\n## how\n\nrun this\n\n```sh\na\n\nb\n```\n \n**note:**\n\nmoo\n\nbye";
-  expect(paragraphs(text)).toEqual([
+  const posts = paragraphs(text);
+  expect(posts).toEqual([
     "hi",
     "the list:\n\n1. milk\n\n2. eggs\n\n- hay",
     "12 cows",
@@ -27,4 +28,9 @@ test("keeps code, lists and what introduces them in one post", () => {
     "**note:**\n\nmoo",
     "bye",
   ]);
+  for (let end = 0; end <= text.length; end++) {
+    const early = finishedParagraphs(text.slice(0, end));
+    expect(early).toEqual(posts.slice(0, early.length));
+  }
+  expect(finishedParagraphs(text)).toEqual(posts.slice(0, -2));
 });

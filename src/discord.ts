@@ -69,14 +69,18 @@ export const untilDiscordRecovers = Schedule.min([
 export class Outbound extends Context.Service<
   Outbound,
   {
-    /** Keeps trying while Discord is down; a reply Discord refuses is logged and dropped. */
+    /**
+     * Keeps trying while Discord is down; a reply Discord refuses is logged and dropped.
+     * Gives the IDs of its messages.
+     */
     reply(reply: {
       readonly channelId: string;
       /** Identifies the reply, so Discord drops it when a retry after a crash sends it again. */
       readonly key: string;
       readonly replyTo: string | undefined;
       readonly text: string;
-    }): Effect.Effect<void>;
+    }): Effect.Effect<readonly string[]>;
+    retract(channelId: string, messageIds: readonly string[]): Effect.Effect<void>;
     typing(channelId: string): Effect.Effect<void>;
   }
 >()("eltoro/discord/Outbound") {
@@ -87,37 +91,39 @@ export class Outbound extends Context.Service<
       return {
         reply: Effect.fn("Outbound.reply")(
           function* ({ channelId, key, replyTo, text }) {
-            yield* Effect.forEach(
-              split(text),
-              (content, part) =>
-                rest
-                  .createMessage(channelId, {
-                    content,
-                    nonce: createHash("sha256")
-                      .update(`${key}-${part} ${content}`)
-                      .digest("hex")
-                      .slice(0, NONCE_LIMIT),
-                    enforce_nonce: true,
-                    allowed_mentions: { parse: ["users"], replied_user: true },
-                    ...(replyTo !== undefined &&
-                      part === 0 && {
-                        message_reference: { message_id: replyTo, fail_if_not_exists: false },
-                      }),
-                  })
-                  .pipe(
-                    Effect.tapError((error) =>
-                      Effect.logWarning("reply not posted", error.message),
-                    ),
-                    Effect.retry({
-                      schedule: untilDiscordRecovers,
-                      while: (error) => !refused(error),
+            return yield* Effect.forEach(split(text), (content, part) =>
+              rest
+                .createMessage(channelId, {
+                  content,
+                  nonce: createHash("sha256")
+                    .update(`${key}-${part} ${content}`)
+                    .digest("hex")
+                    .slice(0, NONCE_LIMIT),
+                  enforce_nonce: true,
+                  allowed_mentions: { parse: ["users"], replied_user: true },
+                  ...(replyTo !== undefined &&
+                    part === 0 && {
+                      message_reference: { message_id: replyTo, fail_if_not_exists: false },
                     }),
-                  ),
-              { discard: true },
+                })
+                .pipe(
+                  Effect.tapError((error) => Effect.logWarning("reply not posted", error.message)),
+                  Effect.retry({
+                    schedule: untilDiscordRecovers,
+                    while: (error) => !refused(error),
+                  }),
+                  Effect.map(({ id }) => id),
+                ),
             );
           },
-          Effect.catch((error) => Effect.logError("Discord refused a reply", error.message)),
+          Effect.catch((error) =>
+            Effect.as(Effect.logError("Discord refused a reply", error.message), []),
+          ),
         ),
+        retract: (channelId, messageIds) =>
+          Effect.forEach(messageIds, (id) => rest.deleteMessage(channelId, id), {
+            discard: true,
+          }).pipe(Effect.catch((error) => Effect.logWarning("post not deleted", error.message))),
         typing: (channelId) => rest.triggerTypingIndicator(channelId).pipe(Effect.ignore),
       };
     }),
