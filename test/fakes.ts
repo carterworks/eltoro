@@ -110,6 +110,8 @@ export const fakeDiscord = Effect.gen(function* () {
   const reactions: string[] = [];
   const typing: string[] = [];
   const deleted: string[] = [];
+  const removed = new Set<string>();
+  let sendDelay = 0;
   const uploads = new Map<string, Uint8Array>();
   const messages = new Map<string, any>();
   let write: Socket.Writer["write"] | undefined;
@@ -223,6 +225,7 @@ export const fakeDiscord = Effect.gen(function* () {
     ),
     "DELETE /channels/:id/messages/:message": Effect.map(param("message"), (id) => {
       deleted.push(messages.get(id).content);
+      removed.add(id);
       return empty;
     }),
     "POST /channels/:id/typing": Effect.map(param("id"), (id) => {
@@ -269,6 +272,7 @@ export const fakeDiscord = Effect.gen(function* () {
     ),
     "POST /channels/:id/messages": Effect.gen(function* () {
       const { input, file } = yield* messageBody;
+      yield* Effect.sleep(sendDelay);
       if (failSends > 0) {
         failSends--;
         return json({ message: "down", code: 0 }, 500);
@@ -339,6 +343,12 @@ export const fakeDiscord = Effect.gen(function* () {
     stallDownloads: (stall: boolean) => Effect.sync(() => void (stalled = stall)),
     failHistory: (channelId?: string) => Effect.sync(() => void (unreadable = channelId)),
     sendReady,
+    /** The bot's messages that a reader still sees. */
+    visible: () =>
+      [...messages.values()]
+        .filter(({ id, author }) => author.id === BOT && !removed.has(id))
+        .map(({ content }) => content),
+    slowSends: (millis: number) => Effect.sync(() => void (sendDelay = millis)),
     failNextSends: (count: number) => Effect.sync(() => void (failSends = count)),
     connected: (times: number) =>
       until(

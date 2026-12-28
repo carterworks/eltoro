@@ -707,6 +707,50 @@ describe.concurrent("el toro", () => {
   );
 
   it.live(
+    "leaves exactly the final answer in the channel, however slow Discord is",
+    () =>
+      Effect.gen(function* () {
+        const { discord, model, script } = yield* makeWorld;
+        const pause = Stream.fromEffectDrain(Effect.sleep("400 millis"));
+        const writing = (text: string) => Stream.concat(Stream.make(text), pause);
+        yield* discord.slowSends(300);
+        yield* script(({ last }) => ({
+          tool: "react",
+          args: { message: last.match(/message (\d+)/)![1], emoji: "🐂", done: true },
+          saying: writing("the answer is 42.\n\nbecause of math.\n\nbye now"),
+        }));
+        yield* discord.say(ids.hangout, amy, "a question");
+        yield* Effect.sleep("2500 millis");
+        const answer = ["the answer is 42.", "because of math.", "bye now"];
+        expect(discord.visible()).toEqual(answer);
+        expect(discord.deleted).toEqual([]);
+
+        yield* script(() => ({
+          tool: "stay_silent",
+          args: {},
+          saying: writing("not for me.\n\ni will stay silent"),
+        }));
+        yield* discord.say(ids.hangout, amy, "hey bob");
+        yield* Effect.sleep("2 seconds");
+        expect(discord.deleted).toEqual(["not for me."]);
+
+        const before = model.requests.length;
+        yield* script(() =>
+          model.requests.length > before + 1
+            ? { status: 400 }
+            : Stream.concat(writing("half an answer.\n\nand then"), Stream.die("cut")),
+        );
+        yield* discord.say(ids.hangout, amy, "another question");
+        yield* until(
+          () => discord.deleted.length === 2,
+          () => `the half answer deleted, not ${JSON.stringify(discord.sent)}`,
+        );
+        expect(discord.visible()).toEqual(answer);
+      }),
+    TIMEOUT,
+  );
+
+  it.live(
     "compacts a long conversation from its cached request, just before the cache expires",
     () =>
       Effect.gen(function* () {
