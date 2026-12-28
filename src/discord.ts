@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NodeHttpClient } from "@effect/platform-node";
 import {
   type Discord as Api,
@@ -10,6 +11,8 @@ import { DiscordLive, DispatchHook } from "dfx/gateway";
 import { Context, Effect, Layer, Queue, Schedule } from "effect";
 import { split } from "./message.ts";
 import { Settings } from "./settings.ts";
+
+const NONCE_LIMIT = 25;
 
 /** Dispatches in arrival order, held from the first one so none is missed while the bot starts. */
 export class Inbox extends Context.Service<Inbox, Queue.Queue<Api.GatewayDispatchPayload>>()(
@@ -90,7 +93,10 @@ export class Outbound extends Context.Service<
                 rest
                   .createMessage(channelId, {
                     content,
-                    nonce: `${key}-${part}`,
+                    nonce: createHash("sha256")
+                      .update(`${key}-${part} ${content}`)
+                      .digest("hex")
+                      .slice(0, NONCE_LIMIT),
                     enforce_nonce: true,
                     allowed_mentions: { parse: ["users"], replied_user: true },
                     ...(replyTo !== undefined &&

@@ -100,9 +100,11 @@ export const channel = Effect.gen(function* () {
         const open = Object.entries(channels?.byId ?? {}).some(
           ([id, { conversationId: own }]) => own === conversationId && openChannels.has(id),
         );
-        return open
-          ? "You see every message in this channel, and most are not for you. Silence is the default: call stay_silent unless you are mentioned or named, nobody else is answering a question, or you have a real correction, answer or punchline. A reaction can be the whole reply. Never just acknowledge, agree or summarise."
-          : "You were mentioned or replied to, so answer. Earlier messages that nobody addressed to you are context.";
+        return `Only what you write after your last tool call is posted, each paragraph as its own message. Never narrate your steps.\n${
+          open
+            ? "You see every message in this channel, and most are not for you. Silence is the default: call stay_silent unless you are mentioned or named, nobody else is answering a question, or you have a real correction, answer or punchline. A reaction can be the whole reply. Never just acknowledge, agree or summarise."
+            : "You were mentioned or replied to, so answer. Earlier messages that nobody addressed to you are context."
+        }`;
       }),
     ],
   });

@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { Context, DateTime, Duration, Effect, FiberMap, FiberSet, Layer, Schedule } from "effect";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { Attachments } from "./attachments.ts";
 import { STAY_SILENT } from "./channel.ts";
 import { COMPACT_ABOVE_TOKENS } from "./compaction.ts";
@@ -16,14 +16,25 @@ import { Outbound } from "./discord.ts";
 import { Channels, OwedReplies, type OwedReply, Schedules } from "./documents.ts";
 import { Harness, HarnessError } from "./harness.ts";
 import { inTurn } from "./in-turn.ts";
-import { type Heard, type Incoming, peopleIn, transcribe } from "./message.ts";
+import {
+  finishedParagraphs,
+  type Heard,
+  type Incoming,
+  paragraphs,
+  peopleIn,
+  transcribe,
+} from "./message.ts";
 import { agentOn, Model } from "./model.ts";
 import { remember } from "./people.ts";
 import { Settings } from "./settings.ts";
 
 const EXPIRY_MARGIN = 0.9;
 const TYPING_REFRESH = "8 seconds";
+const PARAGRAPH_CHECK = "300 millis";
 const EXPECTED_ENDINGS = new Set(["aborted", "reset"]);
+
+const textOf = ({ content }: Pick<AssistantMessage, "content">) =>
+  content.map((part) => (part.type === "text" ? part.text : "")).join("");
 
 export class Sessions extends Context.Service<
   Sessions,
@@ -56,6 +67,8 @@ export class Sessions extends Context.Service<
       const attachments = yield* Attachments;
       const turn = inTurn();
       const deliveries = yield* FiberSet.make<void>();
+      /** Answers posted in part, by channel and the time the model began them. */
+      const begun = new Map<string, { key: string; replyTo: string | undefined; posted: number }>();
       const cacheWatches = yield* FiberMap.make<string, void>();
 
       const channelRecord = (channelId: string) =>
@@ -118,36 +131,83 @@ export class Sessions extends Context.Service<
         settled: SettledSubmissionRecord,
         addressed: boolean,
       ) {
+        const nothing = { text: "", startedAt: 0 };
         if (settled.status === "unanswered")
           return EXPECTED_ENDINGS.has(settled.reason) || !addressed
-            ? ""
-            : `something broke on my end (${settled.reason}). try again?`;
-        if (settled.type !== "input") return "";
+            ? nothing
+            : { ...nothing, text: `something broke on my end (${settled.reason}). try again?` };
+        if (settled.type !== "input") return nothing;
         const answer = yield* harness.commit((tx) => tx.entry(AssistantEntry, settled.answer));
         const said = answer?.model?.[0];
-        if (said?.role !== "assistant") return "";
+        if (said?.role !== "assistant") return nothing;
         const silent = said.content.some(
           (part) => part.type === "toolCall" && part.name === STAY_SILENT,
         );
-        return silent
-          ? ""
-          : said.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+        return silent ? nothing : { text: textOf(said), startedAt: said.timestamp };
+      });
+
+      const post = Effect.fn("Sessions.post")(function* (
+        key: string,
+        { channelId, replyTo }: OwedReply,
+        startedAt: number,
+        posts: readonly string[],
+      ) {
+        const id = `${channelId} ${startedAt}`;
+        const answer = begun.get(id) ?? { key, replyTo, posted: 0 };
+        begun.set(id, answer);
+        const due = posts.slice(answer.posted);
+        for (const text of due) {
+          yield* outbound.reply({
+            channelId,
+            key: `${answer.key}-${answer.posted}`,
+            replyTo: answer.posted === 0 ? answer.replyTo : undefined,
+            text,
+          });
+          answer.posted++;
+        }
+        return due.length > 0;
+      });
+
+      const postParagraphsAsWritten = Effect.fn("Sessions.postParagraphsAsWritten")(function* (
+        key: string,
+        owed: OwedReply,
+      ) {
+        const conversation = yield* existing(owed.channelId);
+        if (!conversation) return;
+        yield* harness
+          .use((h, context) => h.snapshot(LiveDoc, conversation.id, context))
+          .pipe(
+            Effect.flatMap((live) => {
+              const writing = live?.generation?.message as AssistantMessage | undefined;
+              return !writing || writing.content.some(({ type }) => type === "toolCall")
+                ? Effect.succeed(false)
+                : post(key, owed, writing.timestamp, finishedParagraphs(textOf(writing)));
+            }),
+            turn(owed.channelId),
+            // Discord stops showing it at each post.
+            Effect.tap((posted) => (posted ? outbound.typing(owed.channelId) : Effect.void)),
+            Effect.repeat(Schedule.spaced(PARAGRAPH_CHECK)),
+          );
       });
 
       const settle = Effect.fn("Sessions.settle")(function* (
         key: string,
-        { channelId, addressed, replyTo: message }: OwedReply,
+        owed: OwedReply,
         settled: SettledSubmissionRecord,
       ) {
+        const { channelId, addressed } = owed;
         const answer = settled.type === "input" ? settled.answer : undefined;
         const last = (yield* channelRecord(channelId))?.lastAnswer;
-        const posted = answer !== undefined && last !== undefined && answer <= last;
-        const reply = posted ? "" : yield* replyTo(settled, addressed);
-        if (reply.trim()) yield* outbound.reply({ channelId, key, replyTo: message, text: reply });
+        const answered = answer !== undefined && last !== undefined && answer <= last;
+        if (!answered) {
+          const { text, startedAt } = yield* replyTo(settled, addressed);
+          yield* post(key, owed, startedAt, paragraphs(text));
+          begun.delete(`${channelId} ${startedAt}`);
+        }
         yield* harness.commit(async (tx) => {
           delete (await tx.doc(OwedReplies)).byKey[key];
           const channel = (await tx.doc(Channels)).byId[channelId];
-          if (channel && answer !== undefined && !posted) channel.lastAnswer = answer;
+          if (channel && answer !== undefined && !answered) channel.lastAnswer = answer;
         });
       });
 
@@ -183,12 +243,23 @@ export class Sessions extends Context.Service<
           return submission.wait(context);
         });
 
+      const whileTyping =
+        (channelId: string) =>
+        <A, E, R>(work: Effect.Effect<A, E, R>) =>
+          Effect.raceFirst(
+            work,
+            outbound
+              .typing(channelId)
+              .pipe(Effect.repeat(Schedule.spaced(TYPING_REFRESH)), Effect.andThen(Effect.never)),
+          );
+
       const deliver = (key: string, owed: OwedReply) => {
-        const typing = outbound
-          .typing(owed.channelId)
-          .pipe(Effect.repeat(Schedule.spaced(TYPING_REFRESH)), Effect.andThen(Effect.never));
-        const settled = settlement(owed);
-        return (owed.addressed ? Effect.raceFirst(settled, typing) : settled).pipe(
+        const writing = postParagraphsAsWritten(key, owed).pipe(
+          Effect.catch((error) => Effect.logWarning("cannot follow the answer", error)),
+          Effect.andThen(Effect.never),
+        );
+        return Effect.raceFirst(settlement(owed), writing).pipe(
+          whileTyping(owed.channelId),
           Effect.flatMap((record) => turn(owed.channelId)(settle(key, owed, record))),
           Effect.andThen(watchCache(owed.channelId)),
           Effect.catch((error) => Effect.logError("reply not delivered", error)),
@@ -248,9 +319,12 @@ export class Sessions extends Context.Service<
 
       return {
         receive: Effect.fn("Sessions.receive")(function* (message) {
+          const answers = message.addressed || settings.openChannels.has(message.channelId);
           const conversation = yield* open(message);
-          const { transcript, images } = yield* prepare(message);
-          yield* message.addressed || settings.openChannels.has(message.channelId)
+          const { transcript, images } = yield* prepare(message).pipe(
+            answers ? whileTyping(message.channelId) : (work) => work,
+          );
+          yield* answers
             ? answer(conversation, message, transcript, images)
             : overhear(conversation, message, transcript);
         }),

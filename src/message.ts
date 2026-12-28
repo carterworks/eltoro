@@ -81,3 +81,29 @@ export const split = (text: string): string[] => {
   }
   return parts;
 };
+
+const CONTINUES = /^(\s|[-*+•>] |\d+[.)] )/;
+/** The posts a text makes: its paragraphs, with code, lists and what introduces them kept whole. */
+export const paragraphs = (text: string): string[] => {
+  const posts: string[] = [];
+  let open = false;
+  for (const block of text.split(/\n(?:[ \t]*\n)+/)) {
+    if (!block.trim()) continue;
+    const last = posts.at(-1);
+    const joins =
+      last !== undefined && (open || /(^#[^\n]*|:\**)$/.test(last) || CONTINUES.test(block));
+    if (joins) posts[posts.length - 1] = `${last}\n\n${block}`;
+    else posts.push(block);
+    if ((block.match(/^\s*```/gm) ?? []).length % 2 === 1) open = !open;
+  }
+  return posts;
+};
+
+/** Shorter, the newest block may yet turn out to be a list item, such as `1` before `1. milk`. */
+const TELLING_LENGTH = 6;
+
+/** Those posts of a text still being written that nothing written later can change. */
+export const finishedParagraphs = (partial: string): string[] => {
+  const posts = paragraphs(partial);
+  return posts.slice(0, (posts.at(-1) ?? "").length < TELLING_LENGTH ? -2 : -1);
+};
