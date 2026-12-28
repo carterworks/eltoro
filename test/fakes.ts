@@ -347,7 +347,7 @@ type Turn =
   | string
   | Stream.Stream<string>
   | { status: number }
-  | { tool: string; args: object; saying?: string };
+  | { tool: string; args: object; saying?: Stream.Stream<string> };
 export type Request = {
   last: string;
   role: string;
@@ -387,37 +387,35 @@ export const fakeModel = (script: () => Script) =>
           `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, ...choice }] })}\n\n`;
         const scripted = script()(request);
         const turn = Effect.isEffect(scripted) ? yield* scripted : scripted;
-        if (Stream.isStream(turn))
-          return HttpServerResponse.stream(
-            turn.pipe(
-              Stream.map((content) => chunk({ delta: { role: "assistant", content } })),
-              Stream.concat(
-                Stream.make(chunk({ delta: {}, finish_reason: "stop" }), "data: [DONE]\n\n"),
-              ),
-              Stream.encodeText,
-            ),
-            { contentType: "text/event-stream" },
-          );
         if (typeof turn === "object" && "status" in turn) return json({}, turn.status);
-        const [delta, finish_reason] =
-          typeof turn === "string"
-            ? [{ content: turn }, "stop"]
-            : [
+        const words = Stream.isStream(turn)
+          ? turn
+          : typeof turn === "string"
+            ? Stream.make(turn)
+            : (turn.saying ?? Stream.empty);
+        const call =
+          typeof turn === "object" && "tool" in turn
+            ? [
                 {
-                  content: turn.saying,
-                  tool_calls: [
-                    {
-                      index: 0,
-                      id: `c${requests.length}`,
-                      type: "function",
-                      function: { name: turn.tool, arguments: JSON.stringify(turn.args) },
-                    },
-                  ],
+                  index: 0,
+                  id: `c${requests.length}`,
+                  type: "function",
+                  function: { name: turn.tool, arguments: JSON.stringify(turn.args) },
                 },
-                "tool_calls",
-              ];
-        return HttpServerResponse.text(
-          `${chunk({ delta: { role: "assistant", ...(delta as object) }, finish_reason: null })}${chunk({ delta: {}, finish_reason })}data: [DONE]\n\n`,
+              ]
+            : undefined;
+        return HttpServerResponse.stream(
+          words.pipe(
+            Stream.map((content) => chunk({ delta: { role: "assistant", content } })),
+            Stream.concat(
+              Stream.make(
+                chunk({ delta: { role: "assistant", ...(call && { tool_calls: call }) } }),
+                chunk({ delta: {}, finish_reason: call ? "tool_calls" : "stop" }),
+                "data: [DONE]\n\n",
+              ),
+            ),
+            Stream.encodeText,
+          ),
           { contentType: "text/event-stream" },
         );
       }),
