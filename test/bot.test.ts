@@ -664,34 +664,37 @@ describe.concurrent("el toro", () => {
   );
 
   it.live(
-    "shows that it is typing and posts paragraphs as they are written, each once",
+    "shows that it is typing, then posts only the final answer, by paragraph",
     () =>
       Effect.gen(function* () {
         const { discord, replies, script } = yield* makeWorld;
-        const written = yield* Deferred.make<void>();
-        yield* script(({ role }) =>
+        const pause = Stream.fromEffectDrain(Effect.sleep("1 second"));
+        yield* script(({ role, last }) =>
           role === "tool"
-            ? Stream.make("first paragraph\n\nsecond", " paragraph").pipe(
-                Stream.concat(Stream.fromEffectDrain(Deferred.await(written))),
-                Stream.concat(Stream.make(" ends\n\nthird")),
+            ? Stream.make("sure!\n\nanswer to ").pipe(
+                Stream.concat(pause),
+                Stream.concat(Stream.make("amy")),
               )
-            : { tool: "bash", args: { command: "true" }, saying: "let me check" },
+            : last.endsWith("and me")
+              ? "sure!\n\nanswer to bob"
+              : {
+                  tool: "bash",
+                  args: { command: "true" },
+                  saying: Stream.concat(Stream.make("let me look.\n\nthen i will check"), pause),
+                },
         );
-        const asked = yield* discord.say(ids.hangout, amy, "go");
-        expect((yield* replies(1)).map(({ content }) => content)).toEqual(["first paragraph"]);
+        const amys = yield* discord.say(ids.hangout, amy, "go");
+        yield* Effect.sleep("1500 millis");
         expect(discord.typing).toContain(ids.hangout);
-        yield* discord.say(ids.hangout, bob, "and me");
+        const bobs = yield* discord.say(ids.hangout, bob, "and me");
+        yield* replies(4);
         yield* quiet;
-        expect(discord.sent).toHaveLength(1);
-        yield* Deferred.succeed(written, undefined);
-        yield* replies(3);
-        yield* Effect.sleep("1 second");
-        expect(discord.sent.slice(0, 3).map(({ content, replyTo }) => [content, replyTo])).toEqual([
-          ["first paragraph", asked],
-          ["second paragraph ends", undefined],
-          ["third", undefined],
+        expect(discord.sent.map(({ content, replyTo }) => [content, replyTo])).toEqual([
+          ["sure!", amys],
+          ["answer to amy", undefined],
+          ["sure!", bobs],
+          ["answer to bob", undefined],
         ]);
-        expect(discord.sent.filter(({ content }) => content.includes("check"))).toEqual([]);
       }),
     TIMEOUT,
   );
