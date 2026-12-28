@@ -71,7 +71,13 @@ export class Sessions extends Context.Service<
       /** What each channel has seen so far of the answer being written there. */
       const begun = new Map<
         string,
-        { startedAt: number; replyTo: string | undefined; posted: number; messageIds: string[] }
+        {
+          owner: OwedReply["submissionId"];
+          startedAt: number;
+          replyTo: string | undefined;
+          posted: number;
+          messageIds: string[];
+        }
       >();
       const cacheWatches = yield* FiberMap.make<string, void>();
 
@@ -149,7 +155,7 @@ export class Sessions extends Context.Service<
         const silent = said.content.some(
           (part) => part.type === "toolCall" && part.name === STAY_SILENT,
         );
-        return { text: silent ? "" : textOf(said), startedAt: said.timestamp };
+        return silent ? undefined : { text: textOf(said), startedAt: said.timestamp };
       });
 
       const retract = Effect.fn("Sessions.retract")(function* (channelId: string) {
@@ -159,7 +165,7 @@ export class Sessions extends Context.Service<
       });
 
       const post = Effect.fn("Sessions.post")(function* (
-        { channelId, replyTo }: OwedReply,
+        { channelId, replyTo, submissionId: owner }: OwedReply,
         startedAt: number,
         posts: readonly string[],
       ) {
@@ -167,17 +173,23 @@ export class Sessions extends Context.Service<
         // The model failed or went on to use a tool: what it wrote before was not the answer.
         if (before && (before.startedAt !== startedAt || posts.length < before.posted))
           yield* retract(channelId);
-        const answer = begun.get(channelId) ?? { startedAt, replyTo, posted: 0, messageIds: [] };
+        const answer = begun.get(channelId) ?? {
+          owner,
+          startedAt,
+          replyTo,
+          posted: 0,
+          messageIds: [],
+        };
         begun.set(channelId, answer);
         for (const text of posts.slice(answer.posted)) {
-          const messageIds = yield* outbound.reply({
+          yield* outbound.reply({
             channelId,
             // By answer: after a crash, another message it also answers may be the one to post it.
             key: `${channelId}-${startedAt}-${answer.posted}`,
             replyTo: answer.posted === 0 ? answer.replyTo : undefined,
             text,
+            onPosted: (id) => answer.messageIds.push(id),
           });
-          answer.messageIds.push(...messageIds);
           answer.posted++;
         }
       });
@@ -190,9 +202,18 @@ export class Sessions extends Context.Service<
           .pipe(
             Effect.flatMap((live) => {
               if (live?.run?.inputs[0] !== owed.submissionId) return Effect.void;
+              // The answer before is still to be settled.
+              if ((begun.get(owed.channelId)?.owner ?? owed.submissionId) !== owed.submissionId)
+                return Effect.void;
               const writing = live.generation?.message as AssistantMessage | undefined;
-              if (live.tools || writing?.content.some(({ type }) => type === "toolCall"))
-                return retract(owed.channelId);
+              const calls = [
+                ...(live.tools ?? []).map(({ name }) => name),
+                ...(writing?.content ?? []).flatMap((part) =>
+                  part.type === "toolCall" ? [part.name] : [],
+                ),
+              ];
+              if (calls.some((name) => name !== "react")) return retract(owed.channelId);
+              if (calls.length > 0) return Effect.void;
               const posts = writing ? finishedParagraphs(textOf(writing)) : [];
               return writing && posts.length > 0
                 ? post(owed, writing.timestamp, posts)
@@ -215,6 +236,8 @@ export class Sessions extends Context.Service<
         if (!answered) {
           const reply = yield* replyTo(settled, addressed);
           if (reply) yield* post(owed, reply.startedAt, paragraphs(reply.text));
+          else if (settled.status !== "unanswered" || !EXPECTED_ENDINGS.has(settled.reason))
+            yield* retract(channelId);
           begun.delete(channelId);
         }
         yield* harness.commit(async (tx) => {

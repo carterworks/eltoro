@@ -79,7 +79,8 @@ export class Outbound extends Context.Service<
       readonly key: string;
       readonly replyTo: string | undefined;
       readonly text: string;
-    }): Effect.Effect<readonly string[]>;
+      readonly onPosted: (id: string) => void;
+    }): Effect.Effect<void>;
     retract(channelId: string, messageIds: readonly string[]): Effect.Effect<void>;
     typing(channelId: string): Effect.Effect<void>;
   }
@@ -90,8 +91,8 @@ export class Outbound extends Context.Service<
       const rest = yield* DiscordREST;
       return {
         reply: Effect.fn("Outbound.reply")(
-          function* ({ channelId, key, replyTo, text }) {
-            return yield* Effect.forEach(split(text), (content, part) =>
+          function* ({ channelId, key, replyTo, text, onPosted }) {
+            yield* Effect.forEach(split(text), (content, part) =>
               rest
                 .createMessage(channelId, {
                   content,
@@ -107,18 +108,18 @@ export class Outbound extends Context.Service<
                     }),
                 })
                 .pipe(
+                  Effect.timeout("10 seconds"),
+                  Effect.tap(({ id }) => Effect.sync(() => onPosted(id))),
+                  Effect.uninterruptible,
                   Effect.tapError((error) => Effect.logWarning("reply not posted", error.message)),
                   Effect.retry({
                     schedule: untilDiscordRecovers,
                     while: (error) => !refused(error),
                   }),
-                  Effect.map(({ id }) => id),
                 ),
             );
           },
-          Effect.catch((error) =>
-            Effect.as(Effect.logError("Discord refused a reply", error.message), []),
-          ),
+          Effect.catch((error) => Effect.logError("Discord refused a reply", error.message)),
         ),
         retract: (channelId, messageIds) =>
           Effect.forEach(messageIds, (id) => rest.deleteMessage(channelId, id), {
