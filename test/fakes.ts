@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createModels, createProvider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { NodeHttpServer, NodeSocket } from "@effect/platform-node";
-import { ConfigProvider, Duration, Effect, Layer, Schedule, type Scope } from "effect";
+import { ConfigProvider, Duration, Effect, Layer, Schedule, type Scope, Stream } from "effect";
 import {
   type HttpMethod,
   HttpRouter,
@@ -108,6 +108,7 @@ export const fakeDiscord = Effect.gen(function* () {
   const sent: Sent[] = [];
   const outcomes: string[] = [];
   const reactions: string[] = [];
+  const typing: string[] = [];
   const uploads = new Map<string, Uint8Array>();
   const messages = new Map<string, any>();
   let write: Socket.Writer["write"] | undefined;
@@ -219,7 +220,10 @@ export const fakeDiscord = Effect.gen(function* () {
         has_more: false,
       }),
     ),
-    "POST /channels/:id/typing": Effect.succeed(empty),
+    "POST /channels/:id/typing": Effect.map(param("id"), (id) => {
+      typing.push(id);
+      return empty;
+    }),
     "GET /channels/:id/messages/:message": Effect.map(param("message"), (id) =>
       messages.has(id) ? json(messages.get(id)) : json({ message: "Unknown", code: 10008 }, 404),
     ),
@@ -291,6 +295,7 @@ export const fakeDiscord = Effect.gen(function* () {
     sent,
     outcomes,
     reactions,
+    typing,
     messages,
     upload: (name: string, contentType: string, bytes: Uint8Array) => {
       uploads.set(name, bytes);
@@ -338,7 +343,11 @@ export const fakeDiscord = Effect.gen(function* () {
   };
 });
 
-type Turn = string | { status: number } | { tool: string; args: object };
+type Turn =
+  | string
+  | Stream.Stream<string>
+  | { status: number }
+  | { tool: string; args: object; saying?: string };
 export type Request = {
   last: string;
   role: string;
@@ -374,14 +383,28 @@ export const fakeModel = (script: () => Script) =>
           body,
         };
         requests.push(request);
+        const chunk = (choice: object) =>
+          `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, ...choice }] })}\n\n`;
         const scripted = script()(request);
         const turn = Effect.isEffect(scripted) ? yield* scripted : scripted;
+        if (Stream.isStream(turn))
+          return HttpServerResponse.stream(
+            turn.pipe(
+              Stream.map((content) => chunk({ delta: { role: "assistant", content } })),
+              Stream.concat(
+                Stream.make(chunk({ delta: {}, finish_reason: "stop" }), "data: [DONE]\n\n"),
+              ),
+              Stream.encodeText,
+            ),
+            { contentType: "text/event-stream" },
+          );
         if (typeof turn === "object" && "status" in turn) return json({}, turn.status);
         const [delta, finish_reason] =
           typeof turn === "string"
             ? [{ content: turn }, "stop"]
             : [
                 {
+                  content: turn.saying,
                   tool_calls: [
                     {
                       index: 0,
@@ -393,8 +416,6 @@ export const fakeModel = (script: () => Script) =>
                 },
                 "tool_calls",
               ];
-        const chunk = (choice: object) =>
-          `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, ...choice }] })}\n\n`;
         return HttpServerResponse.text(
           `${chunk({ delta: { role: "assistant", ...(delta as object) }, finish_reason: null })}${chunk({ delta: {}, finish_reason })}data: [DONE]\n\n`,
           { contentType: "text/event-stream" },
